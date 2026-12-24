@@ -2,67 +2,64 @@
 
 use super::readings_of;
 use crate::rule::filter_data::SpellerDict;
-use crate::rule::lists::{adjust_case, corrections, has_chunk, is_immunized, match_of, Table};
+use crate::rule::replace::{has_mark, ReplaceRule};
 use crate::tokenizer::ukrainian::{pattern, Readings};
 use crate::types::*;
 
-pub(crate) fn apply(
-    id: &str,
-    table: &Table,
-    speller: Option<&SpellerDict>,
-    sentence: &Sentence,
-    matches: &mut Vec<Suggestion>,
-) {
+pub(crate) fn apply(sentence: &Sentence, rule: &ReplaceRule, speller: Option<&SpellerDict>) -> Vec<Suggestion> {
+    let mut matches = Vec::new();
     for token in sentence.tokens() {
+        let id = rule.settings.id.as_str();
         if id == "UK_SIMPLE_REPLACE_RENAMED" {
-            matches.extend(renamed(id, table, token));
-        } else if !is_immunized(token) && !has_chunk(token, "_ignore_spelling") {
+            matches.extend(renamed(rule, token));
+        } else if !has_mark(token, "_immunized") && !has_mark(token, "_ignore_spelling") {
             matches.extend(if id == "UK_SIMPLE_REPLACE_SOFT" {
-                not_recommended(id, table, token)
+                not_recommended(rule, token)
             } else {
-                wrong(id, table, speller, token)
+                wrong(rule, speller, token)
             });
         }
     }
+    matches
 }
 
-fn found(id: &str, message: String, token: &Token, replacements: Vec<String>) -> Option<Suggestion> {
-    Some(match_of(id, message, std::slice::from_ref(token), replacements))
+fn found(rule: &ReplaceRule, message: String, token: &Token, replacements: Vec<String>) -> Option<Suggestion> {
+    Some(Suggestion::new(rule.settings.id.clone(), message, token.span().clone(), replacements))
 }
 
-fn wrong(id: &str, table: &Table, speller: Option<&SpellerDict>, token: &Token) -> Option<Suggestion> {
+fn wrong(rule: &ReplaceRule, speller: Option<&SpellerDict>, token: &Token) -> Option<Suggestion> {
     let readings = readings_of(token);
     let is_good = |tag: &str| !tag.contains("bad") && !tag.contains("subst") && !tag.starts_with('<');
     if readings.iter().any(|reading| is_good(&reading.tag)) {
         return None;
     }
     let text = token.word().as_str();
-    let replacements = adjust_case(&corrections(table, token, true), text, true);
+    let replacements = rule.word_replacements(token);
     if !replacements.is_empty() {
         let message = format!("«{}» - помилкове слово, виправлення: {}.", text, replacements.join(", "));
-        return found(id, message, token, replacements);
+        return found(rule, message, token, replacements);
     }
     if readings.has_tag(pattern!(".*?adjp:actv.*?:bad.*")) {
-        return found(id, "Активні дієприкметники не властиві українській мові.".to_string(), token, Vec::new());
+        return found(rule, "Активні дієприкметники не властиві українській мові.".to_string(), token, Vec::new());
     }
     if readings.has_tag_part(":bad") && !readings.has_tag_start("number") {
         let mut replacements = speller.map_or(Vec::new(), |speller| speller.suggest(text, 1));
         replacements.retain(|replacement| !replacement.contains(' '));
-        return found(id, "Неправильно написане слово.".to_string(), token, replacements);
+        return found(rule, "Неправильно написане слово.".to_string(), token, replacements);
     }
     None
 }
 
-fn not_recommended(id: &str, table: &Table, token: &Token) -> Option<Suggestion> {
+fn not_recommended(rule: &ReplaceRule, token: &Token) -> Option<Suggestion> {
     const CONTEXT: &str = "ctx:";
     let text = token.word().as_str();
     // can also be an adverb
     if text == "завидна" {
         return None;
     }
-    let (contexts, corrections): (Vec<&str>, Vec<&str>) =
-        corrections(table, token, true).into_iter().partition(|correction| correction.starts_with(CONTEXT));
-    let replacements = adjust_case(&corrections, text, true);
+    let is_context = |text: &String| text.to_lowercase().starts_with(CONTEXT);
+    let (contexts, replacements): (Vec<String>, Vec<String>) =
+        rule.word_replacements(token).into_iter().partition(is_context);
     if replacements.is_empty() {
         return None;
     }
@@ -74,14 +71,14 @@ fn not_recommended(id: &str, table: &Table, token: &Token) -> Option<Suggestion>
         let contexts = contexts.join(", ");
         format!("«{}» вживається лише в таких контекстах: {}, можливо, ви мали на увазі: {}?", text, contexts, better)
     };
-    found(id, message, token, replacements)
+    found(rule, message, token, replacements)
 }
 
 /// Places with a new name
-fn renamed(id: &str, table: &Table, token: &Token) -> Option<Suggestion> {
+fn renamed(rule: &ReplaceRule, token: &Token) -> Option<Suggestion> {
     let mut old_names: Vec<String> = Vec::new();
     for reading in readings_of(token) {
-        if table.get(&reading.lemma).is_none() || !reading.has_tag(pattern!("noun:inanim.*?:prop.*|adj.*")) {
+        if rule.get(&reading.lemma).is_none() || !reading.has_tag(pattern!("noun:inanim.*?:prop.*|adj.*")) {
             // also a normal word
             return None;
         }
@@ -91,20 +88,21 @@ fn renamed(id: &str, table: &Table, token: &Token) -> Option<Suggestion> {
     }
 
     let mut replacements = Vec::new();
-    let mut explanation = "";
+    let mut explanation = String::new();
     for name in &old_names {
-        let names: Vec<&str> = table.get(name)?.split('|').collect();
+        let names = rule.get(name)?;
+        let names: Vec<&str> = names.split('|').collect();
         let (last, new_names) = names.split_last()?;
         if new_names.is_empty() {
             replacements.push(last.to_string());
         } else {
             replacements.extend(new_names.iter().map(|name| name.to_string()));
-            explanation = if explanation.is_empty() { last } else { explanation };
+            explanation = if explanation.is_empty() { last.to_string() } else { explanation };
         }
     }
     let mut message = format!("«{}» було перейменовано", old_names.first()?);
     if !explanation.is_empty() {
         message += &format!(" ({})", explanation);
     }
-    found(id, message, token, replacements)
+    found(rule, message, token, replacements)
 }

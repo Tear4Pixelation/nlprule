@@ -1,6 +1,5 @@
 //! Rules of Russian which LanguageTool implements in Java, a port of `org.languagetool.rules.ru` (LGPL 2.1 or later).
 
-use super::lists::match_of;
 use crate::types::*;
 
 /// `RussianVerbConjugationRule`: "он идут"
@@ -38,7 +37,8 @@ pub(crate) fn verb_conjugation(sentence: &Sentence) -> Vec<Suggestion> {
         };
         if is_wrong {
             let message = "Неверное спряжение глагола или неверное местоимение".to_string();
-            matches.push(match_of("RU_VERB_CONJUGATION", message, &tokens[i..i + 2], Vec::new()));
+            let span = Span::from_positions(tokens[i].span().start(), tokens[i + 1].span().end());
+            matches.push(Suggestion::new("RU_VERB_CONJUGATION".to_string(), message, span, Vec::new()));
         }
     }
     matches

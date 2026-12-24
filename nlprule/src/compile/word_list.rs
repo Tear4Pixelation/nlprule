@@ -188,7 +188,7 @@ mod tests {
             "",
             "[^H]*",
             "H.f|ö",
-            r"(?=.{3}$)(?!\p{Lu}u)\w+",
+            r"(?=.{3}$)(?!\p{Lu}u)\p{L}+",
             r"Ha?+\w*?\b",
         ] {
             let regex = match pattern.strip_suffix("(?i)") {

@@ -728,9 +728,19 @@ def make_build_dir(lang, lt_dir, out_root, java, classpath, keep_going):
 
     make_filter_data(lang, lt_dir, resource_dir, dist_rules, out_dir, java, classpath)
 
+    # lists which the Ukrainian tagger and disambiguation use in code
+    if lang == "uk":
+        (out_dir / "java").mkdir(exist_ok=True)
+        for name in UKRAINIAN_LISTS:
+            copyfile(resource_dir / f"{name}.txt", out_dir / "java" / f"{name}.txt")
+
     (out_dir / "lang_code.txt").write_text(lang)
     logging.info("%s: done", lang)
     return True
+
+
+UKRAINIAN_LISTS = ["case_government", "dash_follower", "dash_left_master", "dash_prefixes", "dash_prefixes_invalid"]
+UKRAINIAN_LISTS += ["derivats", "disambig_dups", "disambig_remove", "entities"]
 
 
 def main():

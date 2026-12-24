@@ -6,6 +6,8 @@
 mod agreement;
 mod case;
 mod chunker;
+mod compounds;
+mod speller;
 mod subject_verb_agreement;
 mod verb_agreement;
 
@@ -30,7 +32,9 @@ pub(crate) struct Resources<'a> {
 /// Applies the German rules to a sentence.
 pub(crate) fn apply(sentence: &Sentence, resources: Resources) -> Vec<Suggestion> {
     let words = read_words(sentence);
-    let mut suggestions = agreement::noun_phrases(sentence, &words, resources);
+    // the speller first, so that other rules win for the same words
+    let mut suggestions = speller::apply(sentence, &words, resources);
+    suggestions.extend(agreement::noun_phrases(sentence, &words, resources));
     suggestions.extend(agreement::sentence_start(sentence, &words, resources));
     suggestions.extend(verb_agreement::apply(sentence, &words, resources));
     suggestions.extend(subject_verb_agreement::apply(sentence, &words, resources));

@@ -231,8 +231,17 @@ pub fn compile(
         rules.read_exceptions(&paths.java_rules_path, &mut build_info);
         let word_lists = paths.java_rules_path.with_file_name("java_lists.txt");
         rules.read_word_lists(&fs::read_to_string(word_lists)?);
+        // the parts of compounds are part of the speller
+        let compounds = fs::read_to_string(paths.speller_wordlist_path.with_file_name("compounds.txt"))?;
+        let is_part = |line: &str| line.starts_with("starts\t") || line.starts_with("middles\t");
+        rules.read_word_lists(&compounds.lines().filter(|line| !is_part(line)).collect::<Vec<_>>().join("\n"));
+        let words = paths.speller_wordlist_path.with_file_name("speller_words.txt");
+        rules.read_word_lists(&fs::read_to_string(words)?);
     }
-    rules.lists = crate::rule::lists::read_lists(lang_code.trim(), &paths.java_data_path)?;
+    let replace_rules_path = paths.grammar_path.with_file_name("replace_rules.json");
+    if replace_rules_path.exists() {
+        rules.replace_rules = crate::rule::replace::from_json(&fs::read_to_string(replace_rules_path)?)?;
+    }
     if !keep_examples {
         rules.remove_examples();
         tokenizer.remove_examples();
@@ -267,7 +276,10 @@ fn build_filter_data(
     paths: &BuildFilePaths,
     lang_code: &str,
 ) -> crate::rule::filter_data::FilterData {
-    use crate::rule::filter_data::*;
+    use crate::rule::{
+        compound::{MIDDLE, START},
+        filter_data::*,
+    };
     use std::collections::HashMap;
 
     let mut data = FilterData {
@@ -278,14 +290,33 @@ fn build_filter_data(
     // speller word list -> FST
     if paths.speller_wordlist_path.exists() {
         let text = fs::read_to_string(&paths.speller_wordlist_path).unwrap_or_default();
-        // word, tab, frequency (0..=25 like in Morfologik)
+        let read = |name: &str| {
+            fs::read_to_string(paths.speller_wordlist_path.with_file_name(name)).unwrap_or_default()
+        };
+        // word, frequency (0..=25 like in Morfologik), flags for compounds
         let words = text.lines().filter_map(|line| {
-            let (word, frequency) = line.split_once('\t')?;
-            Some((word, frequency.parse().ok()?))
+            let mut fields = line.split('\t');
+            let (word, frequency) = (fields.next()?, fields.next()?.parse().ok()?);
+            let flags = fields.next().unwrap_or_default().chars().map(|flag| match flag {
+                'e' => COMPOUND_END,
+                'l' => LISTED,
+                's' => SPLIT_PART,
+                _ => panic!("unknown flag of {}", word),
+            });
+            Some((word, frequency, flags.fold(0, |all, flag| all | flag)))
         });
-        let mut speller = SpellerDict::new(words, lang_code == "de");
-        let prohibited = fs::read_to_string(paths.speller_wordlist_path.with_file_name("prohibit.txt"));
-        speller.prohibit(prohibited.unwrap_or_default().lines());
+        let mut compound_parts: HashMap<String, u8> = HashMap::new();
+        for (list, part) in read("compounds.txt").lines().filter_map(|line| line.split_once('\t')) {
+            match list {
+                "starts" => *compound_parts.entry(part.to_lowercase()).or_default() |= START,
+                "middles" => *compound_parts.entry(part.to_lowercase()).or_default() |= MIDDLE,
+                _ => {}
+            }
+        }
+        let mut speller = SpellerDict::new(words, &compound_parts);
+        speller.set_replacement_pairs(&read("replacement_pairs.txt"));
+        speller.set_corrections(&read("corrections.txt"));
+        speller.prohibit(read("prohibit.txt").lines());
         data.speller = Some(speller);
     }
 

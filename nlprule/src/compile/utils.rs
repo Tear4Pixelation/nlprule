@@ -956,7 +956,14 @@ pub fn wider_regex(regex: &str) -> Option<(String, bool)> {
             '\\' => match chars.next()? {
                 // word boundaries
                 'b' | 'B' if !in_class => part.clear(),
-                escaped if escaped.is_ascii_punctuation() || "dDwWsSpP".contains(escaped) => part.push(escaped),
+                escaped if escaped.is_ascii_punctuation() || "dDwWsS".contains(escaped) => part.push(escaped),
+                // the name of the property is in braces
+                escaped @ ('p' | 'P') if chars.peek() == Some(&'{') => {
+                    part.push(escaped);
+                    while !part.ends_with('}') {
+                        part.push(chars.next()?);
+                    }
+                }
                 _ => return None,
             },
             // nested classes, and operators of classes

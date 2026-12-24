@@ -486,12 +486,8 @@ pub(crate) fn text_family_ids(lang: Option<&str>) -> Vec<&'static str> {
     if lang == "ru" {
         out.push("RU_VERB_CONJUGATION");
     }
-    out.extend(crate::rule::lists::lists_of(lang).iter().map(|(id, _, _)| *id));
     if lang == "br" {
         out.push("BR_TOPO");
-    }
-    if lang == "es" {
-        out.push("ES_QUESTION_MARK");
     }
     out
 }
@@ -514,7 +510,6 @@ fn spelling_config(lang: &str) -> Option<SpellingRuleConfig> {
             id: "MORFOLOGIK_RULE_NL_NL",
             latin_script: true,
         },
-        // de: unknown words are accepted when they decompose into known parts
         "de" => SpellingRuleConfig {
             id: "GERMAN_SPELLER_RULE",
             latin_script: true,
@@ -638,20 +633,6 @@ fn spelling_ignored(word: &str, config: &SpellingRuleConfig) -> bool {
     false
 }
 
-/// Whether each part of a German word with hyphens is known.
-fn german_parts_known(word: &str, speller: &crate::rule::filter_data::SpellerDict) -> bool {
-    let parts: Vec<&str> = word.split('-').collect();
-    // the first letter of any part can be in uppercase: "In-den-Tag-hinein-Leben"
-    parts.len() > 1
-        && parts.iter().all(|part| {
-            // single letters as in "E-Mail" and "x-beliebig"
-            part.chars().count() == 1
-                || part.chars().all(|char| char.is_ascii_digit())
-                || is_all_uppercase(part)
-                || speller.is_known(part.trim_end_matches('.'))
-        })
-}
-
 fn is_all_uppercase(word: &str) -> bool {
     word.chars().any(char::is_alphabetic) && !word.chars().any(char::is_lowercase)
 }
@@ -731,7 +712,9 @@ pub(crate) fn morfologik_spelling(
         None => return Vec::new(),
     };
     let config = match spelling_config(lang) {
-        Some(c) => c,
+        // see `rule::german::speller`
+        Some(c) if lang != "de" => c,
+        Some(_) => return Vec::new(),
         None => return Vec::new(),
     };
 
@@ -840,15 +823,6 @@ pub(crate) fn morfologik_spelling(
         if speller.is_known(word) && !prohibited && lang != "uk" {
             continue;
         }
-        // GermanSpellerRule accepts unknown words that decompose into
-        // dictionary parts (compounds): hyphen segments, or a greedy
-        // left-longest split with >=2 known parts of >=3 chars each.
-        if config.id == "GERMAN_SPELLER_RULE"
-            && !prohibited
-            && (german_parts_known(word, speller) || idx == 0 && speller.is_known(&word.to_lowercase()))
-        {
-            continue;
-        }
         // default options of Morfologik's `Speller`, which the dictionaries for nl and pt disable
         let is_ignored_case = match lang {
             "nl" | "pt" | "uk" => false,
@@ -920,47 +894,6 @@ pub(crate) fn morfologik_spelling(
 // Language gating follows what the local LT 6.5 server fires at the
 // default level (probed 2026-09-28, see delta_log).
 // ---------------------------------------------------------------------------
-
-/// LT `DoublePunctuationRule`: two consecutive equal punctuation marks
-/// ("..", ",,"). "..." (ellipsis) and numeric contexts are allowed; fr also
-/// allows "..," "?.." "!..".
-/// LT `SpanishQuestionMarkDeletionRule`-family behavior (id
-/// `ES_QUESTION_MARK`): a question/exclamation sentence must open with
-/// ¿/¡. Flags the first word with a `¿`/`¡`-prefixed suggestion.
-pub(crate) fn es_question_mark(sentence: &Sentence, lang: Option<&str>) -> Vec<Suggestion> {
-    if lang != Some("es") {
-        return Vec::new();
-    }
-    let tokens: Vec<_> = sentence.iter().collect();
-    if tokens.is_empty() {
-        return Vec::new();
-    }
-    let last = tokens[tokens.len() - 1].word().as_str();
-    let opener = if last.ends_with('?') {
-        '\u{bf}' // ¿
-    } else if last.ends_with('!') {
-        '\u{a1}' // ¡
-    } else {
-        return Vec::new();
-    };
-    let first = tokens[0].word().as_str();
-    if first.starts_with('\u{bf}') || first.starts_with('\u{a1}') {
-        return Vec::new();
-    }
-    // numbers and non-words at sentence start: LT's rule needs a word
-    if !first.chars().next().map_or(false, |c| c.is_alphabetic()) {
-        return Vec::new();
-    }
-    let start = tokens[0].span().start();
-    let end = tokens[0].span().end();
-    let replacement = format!("{}{}", opener, first);
-    vec![Suggestion::new(
-        "ES_QUESTION_MARK".to_string(),
-        "Falta el signo de apertura.".to_string(),
-        Span::new(start.byte..end.byte, start.char..end.char),
-        vec![replacement],
-    )]
-}
 
 /// LT `TopoReplaceRule` (id `BR_TOPO`, br): French place names mapped to
 /// their Breton spellings (rules/br/topo.txt, `French=Breton` lines).
