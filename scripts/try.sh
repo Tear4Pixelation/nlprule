@@ -11,7 +11,7 @@ export NLPRULE_DATE_ANCHOR=2014-01-01
 out=storage/slim
 cargo build --release -p nlprule --features compile,bin,zh,ja --bins 2>&1 | grep -E "^error" -A14 && exit 1
 mkdir -p "$out"
-cp target/release/{check_server,compile,sizes,run,tokens} "$out/"
+cp target/release/{check_server,compile,sizes,run,tokens,readings,speed} "$out/"
 
 check() { # <lang> <corpus> <sentences>
     local lang=$1 corpus=$2 sentences=$3 temp
