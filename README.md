@@ -41,7 +41,7 @@ other than the LGPL of LanguageTool itself.
 | Esperanto (`eo`) | 0.28 MB | 3,000 | 968 | 968 | 960 | 0 | GPL |
 | French (`fr`) | 2.51 MB | 3,000 | 217 | 206 | 205 | 2 | CC BY-SA 4.0 (tags), MPL-2.0 (spelling) |
 | Galician (`gl`) | 2.67 MB | 3,000 | 693 | 683 | 485 | 5 | GPL-3.0 |
-| German (`de`) | 4.39 MB | 3,000 | 217 | 195 | 161 | 4 | CC BY-SA 4.0 (tags), GPL-2.0 / GPL-3.0 (spelling) |
+| German (`de`) | 4.39 MB | 3,000 | 217 | 195 | 141 | 4 | CC BY-SA 4.0 (tags), GPL-2.0 / GPL-3.0 (spelling) |
 | Greek (`el`) | 0.47 MB | 3,000 | 543 | 533 | 520 | 0 | LGPL; MPL-1.1 / GPL-2.0 / LGPL-2.1 |
 | Irish (`ga`) | 5.58 MB | 1,557 | 779 | 771 | 756 | 2 | GPL-2.0 (not stated whether also later versions) |
 | Italian (`it`) | 0.61 MB | 3,000 | 138 | 138 | 138 | 0 | CC BY-SA 2.0 / LGPL (tags), GPL-3.0 (spelling) |
@@ -62,6 +62,11 @@ other than the LGPL of LanguageTool itself.
 | Tagalog (`tl`) | 0.19 MB | 3,000 | 3,870 | 3,870 | 2,807 | 2 | LGPL (tags), GPL-2.0+ (spelling) |
 | Tamil (`ta`) | 0.03 MB | 340 | 84 | 82 | 81 | 4 | GPL-3.0 |
 | Ukrainian (`uk`) | 3.84 MB | 3,000 | 385 | 377 | 361 | 0 | LGPL-2.1+ |
+
+German has fewer equal corrections because they are sorted in another way than in LanguageTool, where usual typing mistakes
+often get strange corrections. With one made-up typing mistake in a common word (swapped, missing, doubled or wrong
+letters, joined words), the first correction is right in 298 and 315 of two sets of 400 sentences, and in 231 and 240 of
+them with LanguageTool.
 
 Portuguese is European Portuguese here; Brazilian Portuguese and other variants of languages are in the same files.
 

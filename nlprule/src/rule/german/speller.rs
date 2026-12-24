@@ -14,6 +14,14 @@ const MAX_WORD_LENGTH: usize = 200;
 /// No similar words are searched for longer words
 const MAX_LENGTH_FOR_SUGGESTIONS: usize = 50;
 
+/// See `Speller::cost`
+const MISTAKE_COST: i32 = 100;
+const DOUBLE_COST: i32 = 70;
+const SWAP_COST: i32 = 80;
+const FIRST_LETTER_COST: i32 = 30;
+const CASING_COST: i32 = 20;
+const FREQUENCY_GAIN: i32 = 6;
+
 /// "ha ben" can be a wrongly split "haben", but not next to these words
 const COMMON_WORDS: &[&str] = &[
     "-", "das", "sein", "mein", "meine", "meinen", "meines", "meiner", "haben", "kein", "keine",
@@ -157,6 +165,46 @@ fn without_dot(word: &str) -> &str {
 
 fn is_all_uppercase(word: &str) -> bool {
     word.chars().any(char::is_alphabetic) && !word.chars().any(char::is_lowercase)
+}
+
+/// The weighted number of mistakes between two words: changed, missing, additional and swapped letters.
+fn typing_distance(wrong: &str, right: &str) -> i32 {
+    let (wrong, right) = (wrong.replace('ß', "ss"), right.replace('ß', "ss"));
+    let (wrong, right): (Vec<char>, Vec<char>) = (wrong.chars().collect(), right.chars().collect());
+    let is_double = |word: &[char], i: usize| i > 0 && word[i] == word[i - 1];
+    let mut rows = vec![vec![0; right.len() + 1]; wrong.len() + 1];
+    for i in 0..=wrong.len() {
+        for j in 0..=right.len() {
+            let mut costs = Vec::with_capacity(4);
+            // the first letter is rarely wrong
+            let change = if i <= 1 && j <= 1 { MISTAKE_COST + FIRST_LETTER_COST } else { MISTAKE_COST };
+            if i > 0 {
+                costs.push(rows[i - 1][j] + if is_double(&wrong, i - 1) { DOUBLE_COST } else { change });
+            }
+            if j > 0 {
+                costs.push(rows[i][j - 1] + if is_double(&right, j - 1) { DOUBLE_COST } else { change });
+            }
+            if i > 0 && j > 0 {
+                let is_umlaut = |first: char, second: char| {
+                    matches!((first, second), ('a', 'ä') | ('o', 'ö') | ('u', 'ü') | ('e', 'ä'))
+                };
+                let (first, second) = (wrong[i - 1], right[j - 1]);
+                let cost = if first == second {
+                    0
+                } else if is_umlaut(first, second) || is_umlaut(second, first) {
+                    DOUBLE_COST
+                } else {
+                    change
+                };
+                costs.push(rows[i - 1][j - 1] + cost);
+            }
+            if i > 1 && j > 1 && wrong[i - 1] == right[j - 2] && wrong[i - 2] == right[j - 1] {
+                costs.push(rows[i - 2][j - 2] + SWAP_COST);
+            }
+            rows[i][j] = costs.into_iter().min().unwrap_or(0);
+        }
+    }
+    rows[wrong.len()][right.len()]
 }
 
 fn char_count(text: &str) -> usize {
@@ -454,7 +502,8 @@ impl<'a, 's> Speller<'a, 's> {
             Vec::new()
         };
         let compounds = super::compounds::corrections(self, word);
-        // the quality of the lists is not known, so take turns
+        // LanguageTool only takes turns with these lists. Usual typing mistakes are found more often if the best
+        // correction of all lists is the first one
         let count = similar.len().max(similar_lower.len()).max(compounds.len());
         let mixed: Vec<&String> = (0..count)
             .flat_map(|i| [&similar, &similar_lower, &compounds].iter().filter_map(|list| list.get(i)).collect::<Vec<_>>())
@@ -462,8 +511,10 @@ impl<'a, 's> Speller<'a, 's> {
         let lower = word.to_lowercase();
         let is_only_casing = |correction: &str| correction.to_lowercase() == lower;
         corrections.extend(mixed.iter().filter(|correction| is_only_casing(correction)).map(|word| word.to_string()));
-        corrections.extend(self.separate(word));
-        corrections.extend(mixed.into_iter().cloned());
+        let mut ranked = self.separate(word);
+        ranked.extend(mixed.into_iter().cloned());
+        ranked.sort_by_cached_key(|correction| self.cost(word, correction));
+        corrections.extend(ranked);
         if corrections.is_empty() && word.contains('-') {
             corrections = self.correct_parts(word);
         }
@@ -481,6 +532,19 @@ impl<'a, 's> Speller<'a, 's> {
         }
         unique.truncate(MAX_SUGGESTIONS);
         unique
+    }
+
+    /// How unlikely it is that somebody who wrote `word` meant `correction`: less for few and usual typing mistakes, and
+    /// for frequent words.
+    fn cost(&self, word: &str, correction: &str) -> i32 {
+        let speller = self.resources.speller;
+        let frequency = match correction.split_once(' ') {
+            Some((first, second)) => speller.frequency(first).min(speller.frequency(second)),
+            None => speller.frequency(correction),
+        };
+        let is_other_casing = starts_uppercase(word) != starts_uppercase(correction);
+        typing_distance(&word.to_lowercase(), &correction.to_lowercase()) + is_other_casing as i32 * CASING_COST
+            - frequency as i32 * FREQUENCY_GAIN
     }
 
     /// Similar words of the vocabulary, the best first.
@@ -504,9 +568,7 @@ impl<'a, 's> Speller<'a, 's> {
             similar.distance += (starts_uppercase(&similar.word) != is_upper) as usize;
         }
         found.retain(|similar| similar.distance <= max_distance);
-        found.sort_by(|first, second| {
-            (first.distance, second.frequency).cmp(&(second.distance, first.frequency))
-        });
+        found.sort_by_cached_key(|similar| self.cost(word, &similar.word));
         let words = found.into_iter().map(|similar| similar.word);
         if is_all_uppercase(word) {
             words.map(|word| word.to_uppercase()).collect()
