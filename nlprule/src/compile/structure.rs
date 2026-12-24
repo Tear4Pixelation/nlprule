@@ -1705,11 +1705,11 @@ pub fn extract_regex_rule_defs(raw_xml: &str) -> Vec<crate::rule::regex_rule::Re
 
         let mut suggestions = Vec::new();
         let mut message = String::new();
-        if let Some(m) = rule
-            .children()
-            .find(|c| c.is_element() && c.tag_name().name() == "message")
+        // suggestions are in the message or after it
+        let content = rule.children().filter(|child| child.has_tag_name("message")).take(1).flat_map(|m| m.children());
+        let outside = rule.children().filter(|child| child.has_tag_name("suggestion"));
         {
-            for node in m.children() {
+            for node in content.chain(outside) {
                 if node.is_text() {
                     let t = node.text().unwrap_or_default();
                     // raw file: only meaningful text (skip pure indentation)

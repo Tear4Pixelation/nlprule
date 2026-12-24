@@ -26,6 +26,7 @@ pub(crate) mod priorities;
 pub mod regex_rule;
 pub(crate) mod replace;
 pub(crate) mod russian;
+pub(crate) mod spelling;
 pub mod synthesizer;
 pub(crate) mod text;
 pub(crate) mod ukrainian;

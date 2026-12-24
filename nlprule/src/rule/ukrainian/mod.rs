@@ -2,7 +2,7 @@
 
 mod replace;
 
-use super::{filter_data::SpellerDict, replace::ReplaceRule};
+use super::{replace::ReplaceRule, spelling::Spelling};
 use crate::tokenizer::ukrainian::Reading;
 use crate::types::*;
 
@@ -10,7 +10,7 @@ use crate::types::*;
 pub(crate) fn apply(
     sentence: &Sentence,
     replace_rules: &[ReplaceRule],
-    speller: Option<&SpellerDict>,
+    speller: Option<&Spelling>,
 ) -> Vec<Suggestion> {
     replace_rules.iter().flat_map(|rule| replace::apply(sentence, rule, speller)).collect()
 }

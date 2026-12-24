@@ -202,13 +202,18 @@ pub(super) fn clean<'t>(word: &'t str, language: &str) -> Cow<'t, str> {
         '\u{300}' => matches!(language, "be" | "ru"),
         _ => false,
     };
-    let has_other_apostrophe = language == "uk" && word.contains(|char| matches!(char, '\u{2019}' | '\u{2BC}'));
+    let is_other_apostrophe = |char| match char {
+        '\u{2019}' => matches!(language, "be" | "uk"),
+        '\u{2BC}' => language == "uk",
+        _ => false,
+    };
+    let has_other_apostrophe = word.contains(is_other_apostrophe);
     if !has_other_apostrophe && !word.contains(is_ignored) || word.chars().all(is_ignored) || word == "\u{2019}" {
         return word.into();
     }
     let word = word.replace(is_ignored, "");
     if has_other_apostrophe {
-        word.replace(|char| matches!(char, '\u{2019}' | '\u{2BC}'), "'").into()
+        word.replace(is_other_apostrophe, "'").into()
     } else {
         word.into()
     }

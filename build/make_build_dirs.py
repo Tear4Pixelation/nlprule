@@ -485,7 +485,9 @@ def make_build_dir(lang, lt_dir, out_root, java, classpath, keep_going):
         extra_grammars = sorted(
             g
             for g in dist_rules.glob("grammar-*.xml")
-            if "-l2-" not in g.name  # L2 variants (e.g. English for German speakers) are separate languages
+            # L2 variants (e.g. English for German speakers) are separate languages, LT does not load the Slovak
+            # "unclassified" rules
+            if "-l2-" not in g.name and g.name != "grammar-nezaradene.xml"
         )
 
         if extra_grammars:
@@ -537,7 +539,6 @@ def make_build_dir(lang, lt_dir, out_root, java, classpath, keep_going):
             "grammar-spelling.xml",
             "grammar-style.xml",
             "grammar-typography.xml",
-            "grammar-nezaradene.xml",
         ]:
             target = out_dir / candidate
             if fetch_github(f"{base}/{candidate}", target):

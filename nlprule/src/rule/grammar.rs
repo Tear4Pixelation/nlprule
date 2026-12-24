@@ -476,7 +476,7 @@ impl Match {
                             }
                         }
 
-                        if word_forms.is_empty() {
+                        if word_forms.is_empty() && !token_text.is_empty() {
                             // no form could be synthesized: LT marks this by parenthesizing the token
                             word_forms = vec![format!("({})", token_text)];
                         }

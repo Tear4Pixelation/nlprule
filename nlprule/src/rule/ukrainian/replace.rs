@@ -1,12 +1,12 @@
 //! Words which should be replaced: `SimpleReplaceRule`, `SimpleReplaceSoftRule` and `SimpleReplaceRenamedRule`
 
 use super::readings_of;
-use crate::rule::filter_data::SpellerDict;
+use crate::rule::spelling::Spelling;
 use crate::rule::replace::{has_mark, ReplaceRule};
 use crate::tokenizer::ukrainian::{pattern, Readings};
 use crate::types::*;
 
-pub(crate) fn apply(sentence: &Sentence, rule: &ReplaceRule, speller: Option<&SpellerDict>) -> Vec<Suggestion> {
+pub(crate) fn apply(sentence: &Sentence, rule: &ReplaceRule, speller: Option<&Spelling>) -> Vec<Suggestion> {
     let mut matches = Vec::new();
     for token in sentence.tokens() {
         let id = rule.settings.id.as_str();
@@ -27,7 +27,7 @@ fn found(rule: &ReplaceRule, message: String, token: &Token, replacements: Vec<S
     Some(Suggestion::new(rule.settings.id.clone(), message, token.span().clone(), replacements))
 }
 
-fn wrong(rule: &ReplaceRule, speller: Option<&SpellerDict>, token: &Token) -> Option<Suggestion> {
+fn wrong(rule: &ReplaceRule, speller: Option<&Spelling>, token: &Token) -> Option<Suggestion> {
     let readings = readings_of(token);
     let is_good = |tag: &str| !tag.contains("bad") && !tag.contains("subst") && !tag.starts_with('<');
     if readings.iter().any(|reading| is_good(&reading.tag)) {
@@ -43,7 +43,7 @@ fn wrong(rule: &ReplaceRule, speller: Option<&SpellerDict>, token: &Token) -> Op
         return found(rule, "Активні дієприкметники не властиві українській мові.".to_string(), token, Vec::new());
     }
     if readings.has_tag_part(":bad") && !readings.has_tag_start("number") {
-        let mut replacements = speller.map_or(Vec::new(), |speller| speller.suggest(text, 1));
+        let mut replacements = speller.map_or(Vec::new(), |speller| speller.close_words(text));
         replacements.retain(|replacement| !replacement.contains(' '));
         return found(rule, "Неправильно написане слово.".to_string(), token, replacements);
     }

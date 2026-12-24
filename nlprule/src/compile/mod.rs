@@ -287,8 +287,14 @@ fn build_filter_data(
         ..Default::default()
     };
 
-    // speller word list -> FST
-    if paths.speller_wordlist_path.exists() {
+    // the spell checker, or for other languages only a list of words
+    let spelling_path = paths.speller_wordlist_path.with_file_name("spelling.json");
+    if let (Ok(settings), Ok(words)) =
+        (fs::read_to_string(&spelling_path), fs::read_to_string(spelling_path.with_extension("txt")))
+    {
+        let spelling = crate::rule::spelling::Spelling::from_files(&settings, &words);
+        data.spelling = Some(spelling.expect("spelling.json is valid"));
+    } else if paths.speller_wordlist_path.exists() {
         let text = fs::read_to_string(&paths.speller_wordlist_path).unwrap_or_default();
         let read = |name: &str| {
             fs::read_to_string(paths.speller_wordlist_path.with_file_name(name)).unwrap_or_default()
