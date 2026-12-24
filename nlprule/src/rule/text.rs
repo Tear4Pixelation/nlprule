@@ -1034,6 +1034,13 @@ fn push_symbol<'t>(
         Some(last) if last.text == opening => {
             stack.pop();
         }
+        // “” and „” have the same closing symbol, which can still belong to the next pair
+        Some(_)
+            if symbols.iter().filter(|(_, other)| *other == closing).count() > 1
+                && symbols.last() != Some(&(opening, closing)) =>
+        {
+            return false;
+        }
         _ => stack.push(symbol(false)),
     }
     true
