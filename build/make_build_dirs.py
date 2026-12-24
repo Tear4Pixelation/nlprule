@@ -299,6 +299,16 @@ def simple_replace_rules(tables, lang=None):
             )
     return "\n".join(parts)
 
+MULTITOKEN_LISTS = {
+    "en": ["en/multiwords.txt"],
+    "de": ["de/multitoken-suggest.txt", "de/hunspell/spelling.txt"],
+    "fr": ["fr/multiwords.txt", "fr/hyphenated_words.txt"],
+    "es": ["es/multiwords.txt", "es/hyphenated_words.txt"],
+    "ca": ["ca/multiwords.txt", "ca/hyphenated_words.txt"],
+    "pt": ["pt/multiwords.txt", "pt/hyphenated_words.txt"],
+    "nl": ["nl/multiwords.txt"],
+}
+
 SPELLER_DICTS = {
     "ca": [("catalan-pos-dict.jar", "ca/ca-ES_spelling")],
     "de": [(None, "de/hunspell/de_DE")],  # loose in the dist

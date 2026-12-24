@@ -77,6 +77,8 @@ pub(crate) mod builtins;
 mod filter;
 pub mod rule;
 pub mod rules;
+#[doc(hidden)]
+pub mod size_report;
 pub mod tokenizer;
 pub mod types;
 pub(crate) mod utils;
