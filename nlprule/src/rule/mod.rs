@@ -549,6 +549,8 @@ impl<'a, 't> Iterator for Suggestions<'a, 't> {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Rule {
     pub(crate) id: Index,
+    /// Index in [Rules::variants](crate::Rules::variants) if the rule is only for one variant of the language.
+    pub(crate) variant: Option<u8>,
     pub(crate) engine: Engine,
     pub(crate) examples: Vec<Example>,
     pub(crate) suggesters: Vec<grammar::Synthesizer>,

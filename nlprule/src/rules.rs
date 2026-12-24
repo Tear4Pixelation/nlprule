@@ -46,6 +46,8 @@ pub struct Rules {
     /// behavior when unset).
     #[serde(skip)]
     pub(crate) builtin_lang: Option<String>,
+    /// Codes of the variants of the language (e.g. `pt-PT` and `pt-BR`) with their own rules, the default one first.
+    pub(crate) variants: Vec<String>,
     /// Shared morphological synthesizer used by rules to inflect lemmas in suggestions.
     pub(crate) synth: Option<std::sync::Arc<crate::rule::synthesizer::Synthesizer>>,
     /// Rule-level `<regexp>` rules (regex-on-sentence-text), applied per
@@ -192,8 +194,37 @@ impl Rules {
     /// serialized with the binary.
     pub fn with_lang<P: AsRef<Path>>(p: P, lang: &str) -> Result<Self, Error> {
         let mut rules = Self::new(p)?;
-        rules.builtin_lang = Some(lang.to_string());
+        rules.set_language(lang);
         Ok(rules)
+    }
+
+    /// Codes of the variants of the language (e.g. `pt-PT` and `pt-BR`), the default one first. Empty if there are no
+    /// differences between them.
+    pub fn variants(&self) -> &[String] {
+        &self.variants
+    }
+
+    /// Sets the code of the language, which can contain a variant (e.g. `pt-BR`). The rules and words of the other
+    /// variants are removed, so this can only be done once.
+    pub fn set_language(&mut self, code: &str) {
+        self.builtin_lang = Some(match code.split_once('-') {
+            Some((language, _)) if !self.variants.is_empty() => language.to_string(),
+            _ => code.to_string(),
+        });
+        let variant = self.variants.iter().position(|variant| variant == code).unwrap_or(0);
+        let is_used = |rule_variant: Option<u8>| rule_variant.map_or(true, |other| other as usize == variant);
+        self.rules.retain(|rule| is_used(rule.variant));
+        self.regex_rules.retain(|rule| is_used(rule.variant));
+        self.index = Default::default();
+        if !self.variants.is_empty() {
+            self.variants.swap(0, variant);
+            self.variants.truncate(1);
+        }
+    }
+
+    /// The code of the variant which is used.
+    pub(crate) fn variant(&self) -> Option<&str> {
+        self.variants.first().map(String::as_str)
     }
 
     /// Creates a new rules set from a reader.
@@ -772,6 +803,7 @@ where
             synth: None,
             filter_data: Default::default(),
             builtin_lang: None,
+            variants: Vec::new(),
             regex_rules: Vec::new(),
             exceptions: Default::default(),
             word_lists: Default::default(),

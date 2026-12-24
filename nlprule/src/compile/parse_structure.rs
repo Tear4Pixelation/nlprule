@@ -1095,6 +1095,7 @@ impl Rule {
             // fields below need information from rule group / category, so are set later
             id: Index::default(),
             name: String::new(),
+            variant: None,
             category_name: String::new(),
             category_type: None,
             enabled: true,

@@ -22,6 +22,8 @@ pub struct RegexRuleDef {
     pub enabled: bool,
     /// The group which is reported, 0 for the whole match.
     pub mark: usize,
+    /// See [Rules::variants](crate::Rules::variants), `None` for all variants.
+    pub(crate) variant: Option<u8>,
 }
 
 /// One part of a `<suggestion>` element.

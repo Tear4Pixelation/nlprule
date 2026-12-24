@@ -297,6 +297,15 @@ impl PosMatcher {
     }
 }
 
+/// The variants of a language with their own rules, the default one first
+fn variants(grammar_path: &Path) -> Vec<String> {
+    let entries = std::fs::read_dir(grammar_path.with_file_name("variants")).into_iter().flatten().flatten();
+    let mut variants: Vec<_> = entries.filter_map(|entry| entry.file_name().into_string().ok()).collect();
+    // like `getDefaultLanguageVariant` of LanguageTool
+    variants.sort_by_key(|variant| (variant != "pt-PT", variant.clone()));
+    variants
+}
+
 impl Rules {
     pub(in crate::compile) fn from_xml<P: AsRef<Path>>(
         path: P,
@@ -304,7 +313,26 @@ impl Rules {
         options: RulesLangOptions,
         filter_data: crate::rule::filter_data::FilterData,
     ) -> Self {
-        let (rules, mut regex_rules) = super::parse_structure::read_rules(path);
+        let path = path.as_ref();
+        let variants = variants(path);
+        // the rules of all variants of the language, then those of each variant, like LanguageTool
+        let mut files = vec![(path.to_path_buf(), None)];
+        files.push((path.with_file_name("style.xml"), None));
+        for (i, variant) in variants.iter().enumerate() {
+            for name in &["grammar.xml", "style.xml"] {
+                files.push((path.with_file_name("variants").join(variant).join(name), Some(i as u8)));
+            }
+        }
+        let mut rules = Vec::new();
+        let mut regex_rules: Vec<crate::rule::regex_rule::RegexRuleDef> = Vec::new();
+        for (i, (file, variant)) in files.iter().enumerate().filter(|(_, (file, _))| file.exists()) {
+            // of the other files, only the rules which are on by default are used
+            let is_main_file = i == 0;
+            let (file_rules, file_regex_rules) = super::parse_structure::read_rules(file);
+            rules.extend(file_rules.into_iter().map(|rule| (rule, *variant, is_main_file)));
+            let used = file_regex_rules.into_iter().filter(|rule| is_main_file || rule.enabled);
+            regex_rules.extend(used.map(|rule| crate::rule::regex_rule::RegexRuleDef { variant: *variant, ..rule }));
+        }
         if std::env::var("NLPRULE_NO_REGEX_RULES").is_ok() {
             regex_rules = Vec::new();
         }
@@ -312,9 +340,13 @@ impl Rules {
 
         let rules: Vec<_> = rules
             .into_iter()
-            .filter_map(|x| match x {
+            .filter_map(|(rule, variant, is_main_file)| match rule {
                 Ok((rule_structure, group, category)) => {
                     let category = category.expect("grammar rules must have category");
+                    let is_enabled = !super::structure::is_off(&rule_structure, group.as_ref(), &category);
+                    if !is_enabled && !is_main_file {
+                        return None;
+                    }
                     let id = Category::new(category.id.as_str());
 
                     let id = if let Some(group) = &group {
@@ -332,38 +364,6 @@ impl Rules {
                                 .expect("ID must be set if not in group."),
                         )
                         .join(0)
-                    };
-
-                    let rule_on = match rule_structure.default.as_deref() {
-                        Some("off") | Some("temp_off") => false,
-                        Some("on") | None => true,
-                        Some(x) => panic!("unknown `default` value: {}", x),
-                    };
-
-                    let group_on = match group.as_ref().and_then(|x| x.default.as_deref()) {
-                        Some("off") | Some("temp_off") => false,
-                        Some("on") | None => true,
-                        Some(x) => panic!("unknown `default` value: {}", x),
-                    };
-
-                    // LT 6.x: rules tagged "picky" (on the rule or its
-                    // group) are off at the default level, which is what
-                    // the HTTP server runs
-                    let picky_off = rule_structure
-                        .tags
-                        .as_deref()
-                        .map(|x| x.split_whitespace().any(|t| t == "picky"))
-                        .unwrap_or(false)
-                        || group
-                            .as_ref()
-                            .and_then(|g| g.tags.as_deref())
-                            .map(|x| x.split_whitespace().any(|t| t == "picky"))
-                            .unwrap_or(false);
-
-                    let category_on = match category.default.as_deref() {
-                        Some("off") | Some("temp_off") => false,
-                        Some("on") | None => true,
-                        Some(x) => panic!("unknown `default` value: {}", x),
                     };
 
                     let name = rule_structure.name.as_ref().map_or_else(
@@ -389,7 +389,8 @@ impl Rules {
                                 rule.name = name;
                                 rule.category_name = category.name;
                                 rule.category_type = category.kind;
-                                rule.enabled = category_on && group_on && rule_on && !picky_off;
+                                rule.enabled = is_enabled;
+                                rule.variant = variant;
                                 Some(rule)
                             } else {
                                 None
@@ -426,6 +427,7 @@ impl Rules {
             synth: build_info.synthesizer().cloned(),
             filter_data,
             builtin_lang: None,
+            variants,
             regex_rules,
             exceptions: Default::default(),
             word_lists: Default::default(),
