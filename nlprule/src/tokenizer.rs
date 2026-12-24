@@ -23,6 +23,7 @@ use std::{
 pub mod ar_stem;
 pub mod chunk;
 pub(crate) mod dutch;
+pub(crate) mod german;
 pub mod cjk;
 pub mod multiword;
 pub mod tag;
@@ -325,7 +326,8 @@ impl Tokenizer {
         let last_word = token_strs.iter().rposition(is_word);
 
         let mut tokens: Vec<_> = token_strs
-            .into_iter()
+            .iter()
+            .cloned()
             .enumerate()
             .filter(|(_, range)| is_word(range))
             .map(|(i, range)| {
@@ -340,14 +342,19 @@ impl Tokenizer {
                 // or not (only trailing whitespace is skipped)
                 let is_sentence_end = Some(i) == last_word;
 
-                let mut tags: Vec<_> = self
-                    .tagger
-                    .get_tags_with_options(
-                        token_text,
-                        if is_sentence_start { Some(true) } else { None },
-                        None,
-                    )
-                    .collect();
+                let mut tags: Vec<_> = if self.tagger.lang_options().german && !is_sentence_start {
+                    let before = token_strs[..i].iter().map(|range| &sentence[range.clone()]);
+                    let after = token_strs[i + 1..].iter().map(|range| &sentence[range.clone()]);
+                    german::readings(&self.tagger, before, token_text, after)
+                } else {
+                    self.tagger
+                        .get_tags_with_options(
+                            token_text,
+                            if is_sentence_start { Some(true) } else { None },
+                            None,
+                        )
+                        .collect()
+                };
 
                 if self.cjk.is_some() && cjk::needs_segmentation(token_text) {
                     tags.extend(cjk::word_data(token_text, self.cjk.unwrap(), &self.tagger));

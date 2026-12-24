@@ -587,9 +587,11 @@ impl<'a> Suggestor<'a> {
                         continue;
                     }
                     // for "den Frau" rather "die Frau" than "der Frau"
-                    let is_other_case = !self
+                    // and for "den Auto" not "den Autos", as "Auto" is no plural
+                    let is_other_case = !(self
                         .determiner
-                        .has_tag_containing(&format!(":{}:{}", case, number));
+                        .has_tag_containing(&format!(":{}:{}", case, number))
+                        && self.noun.has_tag_containing(&format!(":{}", number)));
                     for reading in &self.determiner.readings {
                         let mut candidates: Vec<Vec<String>> = self
                             .determiner_forms(reading, case, number, gender)
