@@ -4,12 +4,13 @@
 //! rules (LanguageTool's "antipatterns") are exported by `build/JavaRuleExporter.java` and are part of the rules file.
 
 mod agreement;
+mod case;
 mod verb_agreement;
 
 use super::engine::composition::MatchSentence;
 use super::engine::AntiPattern;
 use super::synthesizer::Synthesizer;
-use super::Exceptions;
+use super::{Exceptions, WordLists};
 use crate::rule::filter_data::SpellerDict;
 use crate::types::*;
 use crate::utils::codec::Shared;
@@ -19,6 +20,7 @@ use once_cell::unsync::OnceCell;
 #[derive(Clone, Copy)]
 pub(crate) struct Resources<'a> {
     pub exceptions: &'a Exceptions,
+    pub word_lists: &'a WordLists,
     pub synthesizer: &'a Synthesizer,
     pub speller: &'a SpellerDict,
 }
@@ -29,6 +31,7 @@ pub(crate) fn apply(sentence: &Sentence, resources: Resources) -> Vec<Suggestion
     let mut suggestions = agreement::noun_phrases(sentence, &words, resources);
     suggestions.extend(agreement::sentence_start(sentence, &words, resources));
     suggestions.extend(verb_agreement::apply(sentence, &words, resources));
+    suggestions.extend(case::apply(sentence, &words, resources));
     suggestions
 }
 
@@ -47,6 +50,8 @@ struct Word {
     span: Span,
     /// Whether the disambiguation decided that no rule may match here
     immunized: bool,
+    /// Whether the disambiguation decided that this is no spelling mistake
+    ignored_by_speller: bool,
 }
 
 const SENTENCE_START: &str = "SENT_START";
@@ -95,6 +100,15 @@ fn lowercase_first(text: &str) -> String {
     crate::utils::apply_to_first(text, |first| first.to_lowercase().collect())
 }
 
+fn read_readings<'a, 't: 'a>(tags: impl Iterator<Item = &'a WordData<'t>>) -> Vec<Reading> {
+    tags.map(|data| Reading {
+        lemma: data.lemma().as_str().to_string(),
+        tag: data.pos().as_str().to_string(),
+    })
+    .filter(|reading| !matches!(reading.tag.as_str(), "" | "UNKNOWN" | "SENT_END" | "PARA_END"))
+    .collect()
+}
+
 fn read_words(sentence: &Sentence) -> Vec<Word> {
     let start = sentence.span().start();
     let mut words = vec![Word {
@@ -105,21 +119,15 @@ fn read_words(sentence: &Sentence) -> Vec<Word> {
         }],
         span: Span::from_positions(start, start),
         immunized: false,
+        ignored_by_speller: false,
     }];
     words.extend(sentence.iter().map(|token| {
-        let readings = token.word().tags().iter().map(|data| Reading {
-            lemma: data.lemma().as_str().to_string(),
-            tag: data.pos().as_str().to_string(),
-        });
         Word {
             text: token.word().as_str().to_string(),
-            readings: readings
-                .filter(|reading| {
-                    !matches!(reading.tag.as_str(), "" | "UNKNOWN" | "SENT_END" | "PARA_END")
-                })
-                .collect(),
+            readings: read_readings(token.word().tags().iter()),
             span: token.span().clone(),
             immunized: token.chunks().iter().any(|chunk| chunk == "_immunized"),
+            ignored_by_speller: token.chunks().iter().any(|chunk| chunk == "_ignore_spelling"),
         }
     }));
     words

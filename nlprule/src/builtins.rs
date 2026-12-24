@@ -1043,44 +1043,6 @@ pub(crate) fn br_topo(sentence: &Sentence, lang: Option<&str>) -> Vec<Suggestion
     out
 }
 
-/// LT `GermanCaseRule` (id `DE_CASE`): a run of consecutive capitalized
-/// definite articles (Der/Die/Das) — after the leading pair the rest of
-/// the run must be lowercase. Empirically: a 2-token run flags its second
-/// member, runs of 3+ flag from the third member on.
-pub(crate) fn de_case(sentence: &Sentence, lang: Option<&str>) -> Vec<Suggestion> {
-    if lang != Some("de") {
-        return Vec::new();
-    }
-    let tokens: Vec<_> = sentence.iter().collect();
-    let is_cap_article = |w: &str| matches!(w, "Der" | "Die" | "Das");
-    let mut out = Vec::new();
-    let mut i = 1;
-    while i < tokens.len() {
-        if !is_cap_article(tokens[i].word().as_str()) {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < tokens.len() && is_cap_article(tokens[i].word().as_str()) {
-            i += 1;
-        }
-        let run = &tokens[start..i];
-        let from = if run.len() >= 3 { 2 } else { 1 };
-        for token in run.iter().skip(from) {
-            let lower = token.word().as_str().to_lowercase();
-            let s = token.span().start();
-            let e = token.span().end();
-            out.push(Suggestion::new(
-                "DE_CASE".to_string(),
-                "Kleinschreibung der Artikelreihe.".to_string(),
-                Span::new(s.byte..e.byte, s.char..e.char),
-                vec![lower],
-            ));
-        }
-    }
-    out
-}
-
 /// LT `RussianCompoundRule` (id `RU_COMPOUNDS`, resource
 /// ru/compounds.txt): entries marked `+` are words that must be written
 /// joined — the hyphenated form ("по-немногу") gets flagged with the

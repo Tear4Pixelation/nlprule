@@ -245,6 +245,8 @@ pub fn compile(
     let mut rules = Rules::from_xml(&paths.grammar_path, &mut build_info, rules_lang_options, filter_data);
     if lang_code.trim() == "de" {
         rules.read_exceptions(&paths.java_rules_path, &mut build_info);
+        let word_lists = paths.java_rules_path.with_file_name("java_lists.txt");
+        rules.read_word_lists(&fs::read_to_string(word_lists)?);
     }
     if !keep_examples {
         rules.remove_examples();

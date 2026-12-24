@@ -484,7 +484,16 @@ impl Rules {
             builtin_lang: None,
             regex_rules,
             exceptions: Default::default(),
+            word_lists: Default::default(),
             index: Default::default(),
+        }
+    }
+
+    /// Reads the word lists of the rules which are implemented in code, written by `build/JavaRuleExporter.java`.
+    pub(in crate::compile) fn read_word_lists(&mut self, lines: &str) {
+        for (name, word) in lines.lines().filter_map(|line| line.split_once('\t')) {
+            let list = self.word_lists.entry(name.to_string()).or_default();
+            list.insert(word.to_string());
         }
     }
 

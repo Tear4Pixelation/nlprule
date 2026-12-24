@@ -28,6 +28,10 @@ pub mod synthesizer;
 
 use engine::Engine;
 
+/// Lists of words or phrases of the rules which are implemented in code, by name.
+pub(crate) type WordLists = std::collections::BTreeMap<String, std::collections::BTreeSet<String>>;
+
+
 /// The exceptions of the rules which are implemented in code, by the ID of the rule.
 pub(crate) type Exceptions =
     std::collections::BTreeMap<String, Vec<crate::utils::codec::Shared<engine::AntiPattern>>>;

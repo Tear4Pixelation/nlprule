@@ -54,6 +54,7 @@ pub struct Rules {
     pub(crate) regex_rules: Vec<crate::rule::regex_rule::RegexRuleDef>,
     /// Exceptions of the rules which are implemented in code
     pub(crate) exceptions: crate::rule::Exceptions,
+    pub(crate) word_lists: crate::rule::WordLists,
     /// Built when it is needed first
     #[serde(skip)]
     pub(crate) index: once_cell::sync::OnceCell<crate::rule::index::RuleIndex>,
@@ -378,6 +379,7 @@ impl Rules {
                 sentence,
                 crate::rule::german::Resources {
                     exceptions: &self.exceptions,
+                    word_lists: &self.word_lists,
                     synthesizer,
                     speller,
                 },
@@ -388,10 +390,6 @@ impl Rules {
             self.builtin_lang.as_deref(),
         ));
         out.extend(crate::builtins::br_topo(
-            sentence,
-            self.builtin_lang.as_deref(),
-        ));
-        out.extend(crate::builtins::de_case(
             sentence,
             self.builtin_lang.as_deref(),
         ));
@@ -776,6 +774,7 @@ where
             builtin_lang: None,
             regex_rules: Vec::new(),
             exceptions: Default::default(),
+            word_lists: Default::default(),
             index: Default::default(),
         }
     }

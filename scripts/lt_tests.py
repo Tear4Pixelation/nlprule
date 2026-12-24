@@ -49,12 +49,14 @@ def check(rule, name):
     ).stdout
     hits = {result["text"]: result["hits"] for result in map(json.loads, output.splitlines())}
     found = {sentence for sentence in cases if any(hit[0] == rule for hit in hits.get(sentence, []))}
+    # another rule can win if both match the same words
+    by_other = {sentence for sentence in cases if hits.get(sentence)} - found
     good = {sentence for sentence, is_good in cases.items() if is_good}
     bad = cases.keys() - good
-    lines = [f"{rule}: {len(bad & found)} of {len(bad)} wrong sentences found, "
+    lines = [f"{rule}: {len(bad & found)} of {len(bad)} wrong sentences found (and {len(bad & by_other)} by other rules), "
           f"{len(good & found)} of {len(good)} right sentences reported"]
     if only_rule:
-        for title, failures in (("NOT FOUND", bad - found), ("FALSE ALARM", good & found)):
+        for title, failures in (("NOT FOUND", bad - found - by_other), ("FALSE ALARM", good & found)):
             for sentence in sorted(failures)[:failure_count]:
                 lines.append(f"  {title}: {sentence}  {[hit[3] for hit in hits.get(sentence, []) if hit[0] == rule]}")
     return lines

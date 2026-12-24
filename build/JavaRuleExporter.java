@@ -6,7 +6,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
 import java.util.List;
+import java.util.TreeSet;
 import org.languagetool.JLanguageTool;
 import org.languagetool.Language;
 import org.languagetool.Languages;
@@ -14,6 +17,7 @@ import org.languagetool.rules.Rule;
 import org.languagetool.rules.patterns.AbstractPatternRule;
 import org.languagetool.rules.patterns.PatternToken;
 import org.languagetool.rules.patterns.RegexPatternRule;
+import org.languagetool.rules.spelling.SpellingCheckRule;
 import org.languagetool.tagging.disambiguation.rules.DisambiguationPatternRule;
 
 /**
@@ -33,7 +37,30 @@ public class JavaRuleExporter {
             Path directory = Paths.get(args[0], language.getShortCode());
             Files.createDirectories(directory);
             export(language, directory);
+            exportLists(language, directory);
         }
+    }
+
+    /** Word lists which are only in the code, as (rules file) lines of name, tab and value. */
+    private static void exportLists(Language language, Path directory) throws Exception {
+        List<String> lines = new ArrayList<>();
+        if (language.getShortCode().equals("de")) {
+            addList(lines, "case_words", "org.languagetool.rules.de.CaseRule", "exceptions");
+            addList(lines, "case_phrases", "org.languagetool.rules.de.CaseRuleExceptions", "exceptions");
+            addList(lines, "languages", "org.languagetool.rules.de.LanguageNames", "languages");
+        }
+        Files.write(directory.resolve("java_lists.txt"), lines, StandardCharsets.UTF_8);
+    }
+
+    private static void addList(List<String> lines, String name, String className, String fieldName) throws Exception {
+        Field field = Class.forName(className).getDeclaredField(fieldName);
+        field.setAccessible(true);
+        Object value = field.get(null);
+        TreeSet<String> words = new TreeSet<>();
+        for (Object word : value instanceof Object[] ? Arrays.asList((Object[]) value) : (Collection<?>) value) {
+            words.add((String) word);
+        }
+        words.forEach(word -> lines.add(name + "\t" + word));
     }
 
     private static void export(Language language, Path directory) throws Exception {
@@ -46,7 +73,8 @@ public class JavaRuleExporter {
                 if (rule instanceof AbstractPatternRule || rule instanceof RegexPatternRule) {
                     continue;
                 }
-                List<DisambiguationPatternRule> antiPatterns = rule.getAntiPatterns();
+                // the exceptions of these are the phrases of the word lists
+                List<DisambiguationPatternRule> antiPatterns = rule instanceof SpellingCheckRule ? List.of() : rule.getAntiPatterns();
                 list.add(String.join("\t", rule.getId(), rule.isDefaultOff() ? "off" : "on",
                     String.valueOf(antiPatterns.size()), rule.getClass().getName(), rule.getDescription()));
                 if (antiPatterns.isEmpty()) {
