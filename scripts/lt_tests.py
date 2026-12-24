@@ -18,13 +18,18 @@ RULES = {
     "DE_VERBAGREEMENT": "VerbAgreementRuleTest",
     "DE_SUBJECT_VERB_AGREEMENT": "SubjectVerbAgreementRuleTest",
     "DE_CASE": "CaseRuleTest",
+    "UK_PREP_NOUN_INFLECTION_AGREEMENT": "TokenAgreementPrepNounRuleTest",
+    "UK_NUMR_NOUN_INFLECTION_AGREEMENT": "TokenAgreementNumrNounRuleTest",
 }
 STRING = r'"((?:[^"\\]|\\.)*)"'
 
 repository, tools = Path(sys.argv[1]), Path(sys.argv[2])
 only_rule = sys.argv[3] if len(sys.argv) > 3 else None
 failure_count = int(sys.argv[4]) if len(sys.argv) > 4 else 20
-tests = repository / "languagetool-language-modules/de/src/test/java/org/languagetool/rules/de"
+
+
+def test_file(lang, name):
+    return repository / f"languagetool-language-modules/{lang}/src/test/java/org/languagetool/rules/{lang}/{name}.java"
 
 
 def sentences(source):
@@ -36,10 +41,10 @@ def sentences(source):
         method = code if code.startswith("public void") else method
         # one element of a list which a loop checks
         listed = "correct" in method.lower() and re.match(STRING + r"\s*(,|//|$)", code)
-        call = re.match(r"(assertGood|assertBad|assertCorrect|assertIncorrect|assertWrong)\(" + STRING, code)
+        call = re.match(r"(assertGood|assertBad|assertCorrect|assertIncorrect|assertWrong|assertEmptyMatch|assertHasError)\(" + STRING, code)
         simple = re.match(r"assertEquals\((\d), rule\.match\(.*?getAnalyzedSentence\(" + STRING, code)
         if call:
-            yield call[2].replace('\\"', '"'), call[1] in ("assertGood", "assertCorrect")
+            yield call[2].replace('\\"', '"'), call[1] in ("assertGood", "assertCorrect", "assertEmptyMatch")
         elif listed:
             yield listed[1].replace('\\"', '"'), "WithCorrect" in method
         elif simple:
@@ -47,9 +52,12 @@ def sentences(source):
 
 
 def check(rule, name):
-    cases = dict(sentences((tests / f"{name}.java").read_text(encoding="utf-8")))
+    lang = rule.split("_")[0].lower()
+    # texts of several lines would be several sentences for the checker
+    cases = {re.sub(r"\\u([0-9a-fA-F]{4})", lambda code: chr(int(code[1], 16)), text): is_good for text, is_good in sentences(test_file(lang, name).read_text(encoding="utf-8"))
+             if "\\n" not in text}
     output = subprocess.run(
-        [tools / "check_server", tools / "de_tokenizer.bin", tools / "de_rules.bin", "de"],
+        [tools / "check_server", tools / f"{lang}_tokenizer.bin", tools / f"{lang}_rules.bin", lang],
         input="".join(sentence + "\n" for sentence in cases),
         capture_output=True, text=True, check=True,
     ).stdout

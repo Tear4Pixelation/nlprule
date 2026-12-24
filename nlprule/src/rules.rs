@@ -429,6 +429,7 @@ impl Rules {
                 sentence,
                 &self.replace_rules,
                 self.filter_data.spelling.as_ref(),
+                self.synth.as_deref(),
             ));
         }
         out.extend(crate::builtins::br_topo(

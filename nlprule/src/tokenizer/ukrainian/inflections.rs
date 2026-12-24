@@ -21,7 +21,7 @@ pub(crate) struct Inflection {
 }
 
 impl Inflection {
-    fn animacy_matters(&self) -> bool {
+    pub fn animacy_matters(&self) -> bool {
         !matches!(self.animacy, None | Some(Animacy::Both)) && self.case == "v_zna" && self.depends_on_animacy()
     }
 
@@ -54,6 +54,8 @@ impl Inflection {
 }
 
 pub(crate) fn overlaps(first: &[Inflection], second: &[Inflection]) -> bool {
+    // the comparison is not symmetric, Java starts with the shorter list
+    let (first, second) = if first.len() > second.len() { (second, first) } else { (first, second) };
     first.iter().any(|inflection| second.iter().any(|other| inflection.agrees(other)))
 }
 

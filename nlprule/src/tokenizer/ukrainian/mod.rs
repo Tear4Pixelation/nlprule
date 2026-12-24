@@ -12,7 +12,7 @@ mod readings;
 mod words;
 
 pub(crate) use disambiguation::disambiguate;
-pub(crate) use inflections::{adjective_inflections, noun_inflections, overlaps, Inflection};
+pub(crate) use inflections::{adjective_inflections, noun_inflections, overlaps, Animacy, Inflection};
 pub(crate) use readings::additional_readings;
 pub(crate) use words::split;
 
