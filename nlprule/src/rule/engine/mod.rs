@@ -28,6 +28,13 @@ impl TokenEngine {
     fn get_match<'t>(&'t self, sentence: &'t MatchSentence, i: usize) -> Option<MatchGraph<'t>> {
         if let Some(graph) = self.composition.apply(sentence, i) {
             let mut blocked = false;
+            // no pattern matches the tokens of an antipattern, but they can be between the matched ones
+            let matched: Vec<_> = (graph.groups().iter().skip(1).zip(&self.composition.parts))
+                .filter(|(_, part)| part.visible)
+                .flat_map(|(group, _)| group.tokens(sentence))
+                .map(|token| token.span().char().clone())
+                .collect();
+            let start = i;
 
             // TODO: cache / move to outer loop
             for i in 0..sentence.len() {
@@ -52,10 +59,11 @@ impl TokenEngine {
                             .char()
                             .end;
 
-                        let rule_start = graph.by_index(0).span.char().start;
-                        let rule_end = graph.by_index(graph.groups().len() - 1).span.char().end;
-
-                        if anti_start <= rule_end && rule_start <= anti_end {
+                        // the start of the sentence has no text
+                        let has_sentence_start = start == 0 && i == 0;
+                        if has_sentence_start
+                            || matched.iter().any(|token| anti_start < token.end && token.start < anti_end)
+                        {
                             blocked = true;
                             break;
                         }
