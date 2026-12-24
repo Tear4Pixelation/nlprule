@@ -70,7 +70,7 @@ def main():
         }
         # hand-tuned settings not derived here survive a regen (e.g. ar's
         # arabic_stemming was silently dropped by an earlier run)
-        for key in ("arabic_stemming",):
+        for key in ("arabic_stemming", "adds_final_g"):
             if key in existing_tagger:
                 tagger_cfg[key] = existing_tagger[key]
         (out / "tagger.json").write_text(

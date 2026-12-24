@@ -114,7 +114,7 @@ fn article(word: &str) -> Option<&'static str> {
         has_only_letters && prefixes.iter().any(|prefix| lowercase.starts_with(prefix) && lowercase.len() >= prefix.len() + rest)
     };
     let has_long_u = has_only_letters
-        && matches!(lowercase.as_bytes(), [b'u', b'r' | b's', b'a' | b'e' | b'i' | b'o' | b'u', ..]);
+        && matches!(lowercase.as_bytes(), [b'u', b'r' | b's' | b't', b'a' | b'e' | b'i' | b'o' | b'u', ..]);
     let is_an = starts_with(&["unidentif", "unim", "unin"], 1)
         || "aeiou".contains(first.to_ascii_lowercase()) && !starts_with(&["eu", "one", "uni"], 0) && !has_long_u;
     Some(if is_an { "an" } else { "a" })

@@ -827,6 +827,12 @@ mod composition {
         pub(in crate::compile) fn new(mut parts: Vec<Part>) -> Result<Self, Error> {
             let mut id_to_idx = GraphIndices(vec![0]);
 
+            // LanguageTool only leaves out an optional token if one of the next tokens matches, so the last one of a
+            // pattern has to be there (`matchFrom` of `AbstractPatternRulePerformer`)
+            if let Some(last) = parts.last_mut().filter(|last| last.visible) {
+                last.quantifier.min = last.quantifier.min.max(1);
+            }
+
             for (i, part) in parts.iter().enumerate() {
                 if part.visible {
                     id_to_idx.0.push(i + 1);
