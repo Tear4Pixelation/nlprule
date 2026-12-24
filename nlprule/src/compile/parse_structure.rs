@@ -55,16 +55,32 @@ pub(crate) struct BuildInfo {
     regex_cache: RegexCache,
     synthesizer: Option<Arc<crate::rule::synthesizer::Synthesizer>>,
     lang: String,
+    /// lowercased word -> all casings in the word store
+    casings: DefaultHashMap<String, Vec<(String, WordIdInt)>>,
 }
 
 impl BuildInfo {
     pub fn new(tagger: Arc<Tagger>, regex_cache: RegexCache) -> Self {
+        let mut casings: DefaultHashMap<String, Vec<(String, WordIdInt)>> = DefaultHashMap::default();
+        for (word, id) in tagger.word_store().iter() {
+            casings
+                .entry(word.to_lowercase())
+                .or_default()
+                .push((word.clone(), *id));
+        }
+
         BuildInfo {
+            casings,
             tagger,
             regex_cache,
             synthesizer: None,
             lang: String::new(),
         }
+    }
+
+    /// All words in the word store which are equal to the lowercased word, ignoring the case.
+    pub fn words_ignoring_case(&self, lower: &str) -> &[(String, WordIdInt)] {
+        self.casings.get(lower).map_or(&[], |words| words.as_slice())
     }
 
     pub fn set_lang(&mut self, lang: String) {

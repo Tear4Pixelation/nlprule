@@ -280,85 +280,42 @@ impl MultiwordTagger {
 }
 
 /// If the regex is a pure alternation of literals (e.g. the generated
-/// simple-replace rules), returns the matching word ids directly.
-fn literal_alternation_set(
-    regex: &crate::utils::regex::Regex,
-    info: &BuildInfo,
-) -> Option<DefaultHashSet<WordIdInt>> {
-    let pattern = regex.as_str();
-
+/// simple-replace rules), returns the lowercased literals. A quick way to find all words which can match it.
+fn literal_alternatives(regex: &Regex) -> Option<Vec<String>> {
     // strip the full-match wrapper added by from_java_regex
-    let inner = pattern
+    let inner = regex
+        .as_str()
         .strip_prefix("^(?:")
         .and_then(|x| x.strip_suffix(")$"))?;
 
-    if inner.is_empty() {
-        return None;
-    }
-
-    // case-insensitive regexes were rewritten by `from_java_regex` into
-    // single-char classes (e.g. `[wW][oO][rR][dD]`); undo that representation
-    let lowercased: Option<Vec<String>> = inner
+    inner
         .split('|')
-        .map(|alt| {
+        .map(|alternative| {
             let mut word = String::new();
-            let mut chars = alt.chars().peekable();
+            let mut chars = alternative.chars();
 
-            while let Some(c) = chars.next() {
-                match c {
+            while let Some(char) = chars.next() {
+                match char {
+                    // case-insensitive regexes were rewritten by `from_java_regex` into
+                    // single-char classes (e.g. `[wW][oO][rR][dD]`); undo that representation
                     '[' => {
-                        // expect exactly two cased chars: lowercase + uppercase
-                        let a = chars.next()?;
-                        let b = chars.next()?;
-                        if chars.next() != Some(']') || a.to_lowercase().next() != b.to_lowercase().next() {
+                        let first = chars.next()?;
+                        let second = chars.next()?;
+                        if chars.next() != Some(']') || !first.to_lowercase().eq(second.to_lowercase()) {
                             return None;
                         }
-                        word.push(a.to_lowercase().next()?);
+                        word.extend(first.to_lowercase());
                     }
                     ']' | '\\' | '.' | '^' | '$' | '?' | '*' | '+' | '(' | ')' | '{' | '}' => {
                         return None;
                     }
-                    _ => word.push(c),
+                    _ => word.extend(char.to_lowercase()),
                 }
             }
 
-            if word.is_empty() {
-                None
-            } else {
-                Some(word)
-            }
+            Some(word).filter(|word| !word.is_empty())
         })
-        .collect();
-
-    let words = lowercased?;
-
-    let mut set = DefaultHashSet::default();
-    for word in words {
-        // a case-insensitive literal matches the word in the casings that can
-        // occur in the word store: as-is, lowercase, capitalized and uppercase
-        for variant in [
-            word.clone(),
-            word.to_lowercase(),
-            capitalize(&word),
-            word.to_uppercase(),
-        ] {
-            // O(1) word store lookup
-            if let Some(id) = info.tagger().id_word(variant.into()).1 {
-                set.insert(id);
-            }
-        }
-    }
-
-    Some(set)
-}
-
-/// Upper-cases the first char of the string.
-fn capitalize(word: &str) -> String {
-    let mut chars = word.chars();
-    match chars.next() {
-        Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
-        None => String::new(),
-    }
+        .collect()
 }
 
 impl TextMatcher {
@@ -375,9 +332,15 @@ impl TextMatcher {
 
             if let Some(set) = info.mut_regex_cache().get(&matcher_hash) {
                 set.clone()
-            } else if let Some(set) = literal_alternation_set(&regex, info) {
+            } else if let Some(words) = literal_alternatives(regex).filter(|_| !matcher.negate) {
                 // fast path: a pure alternation of literals resolves through the
-                // word store directly instead of matching every word against the regex
+                // word store directly instead of matching every word against the regex.
+                let set: DefaultHashSet<_> = words
+                    .iter()
+                    .flat_map(|word| info.words_ignoring_case(word))
+                    .filter(|(word, _)| matcher.is_match(word, None, None))
+                    .map(|(_, id)| *id)
+                    .collect();
                 let set = if set.len() > 100 { None } else { Some(set) };
                 info.mut_regex_cache().insert(matcher_hash, set.clone());
                 set
