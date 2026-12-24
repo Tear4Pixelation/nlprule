@@ -193,6 +193,14 @@ pub fn compile(
     // created after them
     let only_needed_forms = matches!(lang_code.trim(), "be" | "el" | "lt" | "ru" | "sk" | "sl" | "sr");
 
+    // the compounds of other languages are only looked up by the speller
+    let compound_starts: std::collections::HashSet<String> = if lang_code.trim() == "nl" {
+        let starts = fs::read_to_string(paths.speller_wordlist_path.with_file_name("compound_starts.txt"))?;
+        starts.lines().map(|start| start.to_string()).collect()
+    } else {
+        Default::default()
+    };
+
     info!("Creating tagger and morphological synthesizer.");
     let (tagger, synthesizer) = rayon::join(
         || {
@@ -204,11 +212,22 @@ pub fn compile(
                 // only the Polish dictionary has several tags in one entry, in the others "+" is a part of tags
                 lang_code.trim() == "pl",
                 &rule_tags,
+                &compound_starts,
             )
         },
         || {
-            let is_needed = |_: &str| !only_needed_forms;
-            crate::rule::synthesizer::from_dumps(&paths.synth_dump_path, &manual_synth_paths, synth_kind, is_needed)
+            // no Dutch rule asks for forms of names and the like
+            let is_dutch = lang_code.trim() == "nl";
+            let is_needed = |tag: &str| {
+                !only_needed_forms && (!is_dutch || ["WKW", "BNW", "ZNW"].iter().any(|start| tag.starts_with(start)))
+            };
+            crate::rule::synthesizer::from_dumps(
+                &paths.synth_dump_path,
+                &manual_synth_paths,
+                synth_kind,
+                is_needed,
+                &compound_starts,
+            )
         },
     );
     let (mut tagger, words) = tagger?;
@@ -258,7 +277,13 @@ pub fn compile(
     if only_needed_forms {
         let is_needed = rules.synthesized_tags(build_info.tagger());
         let synthesizer =
-            crate::rule::synthesizer::from_dumps(&paths.synth_dump_path, &manual_synth_paths, synth_kind, is_needed);
+            crate::rule::synthesizer::from_dumps(
+                &paths.synth_dump_path,
+                &manual_synth_paths,
+                synth_kind,
+                is_needed,
+                &compound_starts,
+            );
         rules.synth = Some(Arc::new(synthesizer)).filter(|synthesizer| !synthesizer.is_empty());
     }
     if lang_code.trim() == "de" {
@@ -301,6 +326,13 @@ pub fn compile(
     tokenizer.to_writer(tokenizer_dest)?;
 
     Ok(())
+}
+
+/// The tags of the last parts of compounds: nouns in Dutch
+pub(crate) fn compound_tags(tag_ids: &std::collections::HashMap<&str, u16>) -> Vec<u16> {
+    let mut tags: Vec<u16> = tag_ids.iter().filter(|(tag, _)| tag.starts_with("ZNW")).map(|(_, id)| *id).collect();
+    tags.sort_unstable();
+    tags
 }
 
 /// The tags which the disambiguation rules give to words

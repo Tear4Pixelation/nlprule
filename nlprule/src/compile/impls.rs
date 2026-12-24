@@ -100,6 +100,8 @@ impl Tagger {
     ///
     /// * `splits_tags`: Whether a line can have several tags, separated by `+`.
     /// * `rule_tags`: Tags which only rules add to words.
+    /// * `compound_starts`: First parts of compounds, which are only stored if their readings do not follow from the
+    /// last part.
     ///
     /// Also returns all known words, sorted. The words do not have IDs yet, see [BuildInfo::word_ids].
     pub(in crate::compile) fn from_dumps<S1: AsRef<Path>, S2: AsRef<Path>>(
@@ -109,6 +111,7 @@ impl Tagger {
         lang_options: TaggerLangOptions,
         splits_tags: bool,
         rule_tags: &HashSet<String>,
+        compound_starts: &HashSet<String>,
     ) -> std::io::Result<(Self, WordList)> {
         let texts = Tagger::read_files(paths)?;
         let mut lines = Tagger::parse_lines(&texts, &Tagger::read_files(remove_paths)?, splits_tags);
@@ -180,7 +183,12 @@ impl Tagger {
         drop(lines);
 
         let tagger = Tagger {
-            readings: Inflections::new(&entries),
+            readings: Inflections::with_compounds(
+                &entries,
+                compound_starts,
+                super::compound_tags(&tag_ids),
+                false,
+            ),
             word_ids: Default::default(),
             tag_store,
             lang_options,

@@ -196,6 +196,12 @@ pub(crate) struct TaggerLangOptions {
     /// Whether words like "goin'" have the tags of "going" (`EnglishTagger`)
     #[serde(default)]
     pub adds_final_g: bool,
+    /// Whether accents can show emphasis, as in the Dutch "één". They are ignored if the word has no tags with them.
+    #[serde(default)]
+    pub ignore_emphasis: bool,
+    /// Whether the readings depend on the capitals and the words around as in LT's `GermanTagger`.
+    #[serde(default)]
+    pub german: bool,
 }
 
 impl Default for TaggerLangOptions {
@@ -205,6 +211,8 @@ impl Default for TaggerLangOptions {
             always_add_lower_tags: false,
             arabic_stemming: false,
             adds_final_g: false,
+            ignore_emphasis: false,
+            german: false,
             extra_tags: Vec::new(),
             retain_last: false,
         }
@@ -235,6 +243,7 @@ mod tag_store_serde {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum AddLower {
     Always,
     IfEmpty,
@@ -295,6 +304,7 @@ impl<'a> ExactSizeIterator for StrictTagIter<'a> {
 }
 
 const MAX_COMPOUND_PARTS: usize = 4;
+const MIN_COMPOUND_END: isize = 4;
 
 /// Names and endings which look like the last part of a compound, but are none ("Vögelchen")
 const NO_COMPOUND_ENDS: &[&str] = &["Chen", "Lein", "Isch", "Lich"];
@@ -387,6 +397,7 @@ impl Tagger {
         let readings: Vec<_> = self
             .readings
             .get(word)
+            .into_iter()
             .map(|(lemma, pos)| (lemma, PosIdInt(pos)))
             .collect();
 
@@ -419,8 +430,11 @@ impl Tagger {
         };
         if LINKS
             .iter()
-            .filter_map(|link| text.strip_suffix(link))
-            .any(|part| is_word(part) || self.is_known(part))
+            .filter_map(|link| text.strip_suffix(link).map(|part| (link, part)))
+            // letters like in "U-Bahn" need the hyphen, "Gestern" is not "G", "e" and "Stern"
+            .any(|(link, part)| {
+                is_word(part) || (self.is_known(part) && (*link == "-" || part.chars().nth(1).is_some()))
+            })
         {
             return true;
         }
@@ -516,7 +530,8 @@ impl Tagger {
             Some(WordIdInt::EMPTY)
         } else if let Some(id) = self.word_ids.get(&text) {
             Some(WordIdInt::from_bytes(&id))
-        } else if self.readings.contains(&text) {
+        // compounds which are not stored can be in a set
+        } else if self.readings.is_stored(&text) {
             Some(WordIdInt::IN_NO_SET)
         } else {
             None
@@ -526,7 +541,7 @@ impl Tagger {
 
     /// Whether the word is in the dictionary.
     pub fn is_known(&self, word: &str) -> bool {
-        self.id_word(word.into()).1.is_some()
+        self.id_word(word.into()).1.is_some() || self.readings.contains(word)
     }
 
     /// Get the tags and lemmas (as [WordData]) for the given word.
@@ -545,20 +560,32 @@ impl Tagger {
         add_lower: Option<bool>,
         use_compound_split_heuristic: Option<bool>,
     ) -> TagIter<'a> {
-        let add_lower = add_lower.unwrap_or(self.lang_options.always_add_lower_tags);
-        let use_compound_split_heuristic =
-            use_compound_split_heuristic.unwrap_or(self.lang_options.use_compound_split_heuristic);
+        let add_lower = if add_lower.unwrap_or(self.lang_options.always_add_lower_tags) {
+            AddLower::Always
+        } else {
+            AddLower::IfEmpty
+        };
+        self.find_tags(
+            word,
+            add_lower,
+            use_compound_split_heuristic.unwrap_or(self.lang_options.use_compound_split_heuristic),
+        )
+    }
 
+    /// The tags of a word or a compound without those of the lowercase word
+    pub(crate) fn get_cased_tags<'a>(&'a self, word: &'a str) -> TagIter<'a> {
+        self.find_tags(word, AddLower::Never, self.lang_options.use_compound_split_heuristic)
+    }
+
+    fn find_tags<'a>(
+        &'a self,
+        word: &str,
+        add_lower: AddLower,
+        use_compound_split_heuristic: bool,
+    ) -> TagIter<'a> {
         let mut tags = TagIter {
             tagger: &self,
-            tag_iter: self.get_strict_tags(
-                word,
-                if add_lower {
-                    AddLower::Always
-                } else {
-                    AddLower::IfEmpty
-                },
-            ),
+            tag_iter: self.get_strict_tags(word, add_lower),
             prefix: None,
             skip_verbs: false,
         };
@@ -567,7 +594,12 @@ impl Tagger {
             let without_apostrophe = &word[..word.len() - 1];
             let is_uppercase = !word.chars().any(char::is_lowercase);
             let full_word = format!("{}{}", without_apostrophe, if is_uppercase { "G" } else { "g" });
-            tags.tag_iter = self.get_strict_tags(&full_word, if add_lower { AddLower::Always } else { AddLower::IfEmpty });
+            tags.tag_iter = self.get_strict_tags(&full_word, if matches!(add_lower, AddLower::Always) { AddLower::Always } else { AddLower::IfEmpty });
+        }
+        if self.lang_options.ignore_emphasis && tags.tag_iter.len() == 0 {
+            if let Some(plain) = super::dutch::without_emphasis(word) {
+                tags.tag_iter = self.get_strict_tags(&plain, AddLower::IfEmpty);
+            }
         }
 
         // compound splitting heuristic, seems to work reasonably well
@@ -577,7 +609,7 @@ impl Tagger {
             if n_chars >= 7 {
                 let indices = word
                     .char_indices()
-                    .take(std::cmp::max(n_chars - 4, 0) as usize)
+                    .take(std::cmp::max(n_chars - MIN_COMPOUND_END + 1, 0) as usize)
                     .skip(1)
                     .map(|x| x.0);
                 // the word always has at least one char if the above condition is satisfied
@@ -597,7 +629,7 @@ impl Tagger {
 
                     let next_tags = self.get_strict_tags(
                         &next,
-                        if add_lower {
+                        if matches!(add_lower, AddLower::Always) {
                             AddLower::Always
                         } else {
                             AddLower::Never

@@ -42,10 +42,6 @@ pub struct Synthesizer {
     /// Lemma -> forms with the index of their POS tag
     forms: Inflections,
     tags: Vec<String>,
-    /// (lemma, pos tag) -> manually added forms (`added.txt`)
-    manual: HashMap<(String, String), Vec<String>>,
-    /// (lemma, pos tag) -> forms to remove (`removed.txt`, `do-not-synthesize.txt`)
-    removed: HashMap<(String, String), Vec<String>>,
     kind: SynthesizerKind,
 }
 
@@ -54,22 +50,12 @@ impl Synthesizer {
         Synthesizer {
             forms: Inflections::default(),
             tags: Vec::new(),
-            manual: HashMap::new(),
-            removed: HashMap::new(),
             kind,
         }
     }
 
     pub(crate) fn kind(&self) -> SynthesizerKind {
         self.kind
-    }
-
-    pub(crate) fn insert_manual(&mut self, lemma: String, pos: String, form: String) {
-        self.manual.entry((lemma, pos)).or_default().push(form);
-    }
-
-    pub(crate) fn insert_removed(&mut self, lemma: String, pos: String, form: String) {
-        self.removed.entry((lemma, pos)).or_default().push(form);
     }
 
     /// Whether the dictionary has forms of `lemma`.
@@ -91,17 +77,10 @@ impl Synthesizer {
             let forms = self.forms.get(lemma);
             results.extend(
                 forms
+                    .into_iter()
                     .filter(|(_, form_tag)| *form_tag as usize == tag)
                     .map(|(form, _)| form),
             );
-        }
-
-        if let Some(manual_forms) = self.manual.get(&(lemma.to_string(), pos.to_string())) {
-            results.extend(manual_forms.iter().cloned());
-        }
-
-        if let Some(remove_forms) = self.removed.get(&(lemma.to_string(), pos.to_string())) {
-            results.retain(|x| !remove_forms.contains(x));
         }
 
         results.retain(|form| !self.is_exception(form));
@@ -229,18 +208,6 @@ impl Synthesizer {
             }
         }
 
-        for ((m_lemma, m_pos), forms) in self.manual.iter() {
-            if m_lemma == lemma && pos_regex.is_match(m_pos) {
-                results.extend(forms.iter().cloned());
-            }
-        }
-
-        for ((r_lemma, r_pos), forms) in self.removed.iter() {
-            if r_lemma == lemma && pos_regex.is_match(r_pos) {
-                results.retain(|x| !forms.contains(x));
-            }
-        }
-
         let mut seen = HashSet::new();
         results.retain(|form| !self.is_exception(form) && seen.insert(form.clone()));
         results
@@ -306,70 +273,75 @@ mod build {
         manual: &[std::path::PathBuf],
         kind: SynthesizerKind,
         is_needed: impl Fn(&str) -> bool,
+        compound_starts: &std::collections::HashSet<String>,
     ) -> Synthesizer {
         use rayon::prelude::*;
-        use std::convert::TryFrom;
+        use std::{
+            collections::{HashMap, HashSet},
+            convert::TryFrom,
+        };
 
         let mut synthesizer = Synthesizer::new(kind);
 
-        if let Ok(text) = std::fs::read_to_string(synth_dump) {
-            let mut lines: Vec<(&str, &str, &str)> = text
-                .par_lines()
-                .filter_map(|line| {
-                    let (key, form) = line.trim_end_matches('\r').split_once('\t')?;
-                    // the lemma can contain `|`, the tag can not
-                    let (lemma, tag) = key.rsplit_once('|')?;
-                    Some((lemma, form, tag))
-                })
-                .collect();
-            // the forms of a lemma have to keep their order
-            lines.par_sort_by(|(lemma, _, _), (other_lemma, _, _)| lemma.cmp(other_lemma));
-
-            let mut needed: HashMap<&str, bool> = HashMap::new();
-            lines.retain(|(_, _, tag)| *needed.entry(*tag).or_insert_with(|| is_needed(tag)));
-
-            let mut tag_ids: HashMap<&str, u16> = HashMap::new();
-            let mut entries = Vec::with_capacity(lines.len());
-            for (lemma, form, tag) in lines {
-                let next_id = u16::try_from(tag_ids.len()).expect("there are less than 65536 tags");
-                let tag_id = *tag_ids.entry(tag).or_insert(next_id);
-                if next_id == tag_id {
-                    synthesizer.tags.push(tag.to_string());
-                }
-                entries.push((lemma, form, tag_id));
-            }
-            synthesizer.forms = Inflections::new(&entries);
-        }
-
+        let mut added: Vec<[String; 3]> = Vec::new();
+        let mut removed: HashSet<[String; 3]> = HashSet::new();
         for path in manual {
-            if let Ok(content) = std::fs::read_to_string(path) {
-                for line in content.lines() {
-                    let line = line.trim_start();
-                    if line.is_empty() || line.starts_with('#') {
+            let is_removed = path
+                .file_name()
+                .map_or(false, |name| name == "removed.txt" || name == "do-not-synthesize.txt");
+            for line in std::fs::read_to_string(path).unwrap_or_default().lines() {
+                let line = line.trim_start();
+                if line.starts_with('#') {
+                    continue;
+                }
+                let mut parts = line.split('\t');
+                if let (Some(form), Some(lemma), Some(tag)) = (parts.next(), parts.next(), parts.next()) {
+                    let entry = [lemma.to_string(), form.to_string(), tag.to_string()];
+                    if entry.iter().any(|part| part.is_empty()) {
                         continue;
-                    }
-
-                    let mut parts = line.split('\t');
-                    let form = parts.next().unwrap_or("").to_string();
-                    let lemma = parts.next().unwrap_or("").to_string();
-                    let pos = parts.next().unwrap_or("").to_string();
-
-                    if form.is_empty() || lemma.is_empty() || pos.is_empty() {
-                        continue;
-                    }
-
-                    if path.file_name().map_or(false, |x| x == "removed.txt")
-                        || path
-                            .file_name()
-                            .map_or(false, |x| x == "do-not-synthesize.txt")
-                    {
-                        synthesizer.insert_removed(lemma, pos, form);
+                    } else if is_removed {
+                        removed.insert(entry);
                     } else {
-                        synthesizer.insert_manual(lemma, pos, form);
+                        added.push(entry);
                     }
                 }
             }
         }
+
+        let text = std::fs::read_to_string(synth_dump).unwrap_or_default();
+        let mut lines: Vec<(&str, &str, &str)> = text
+            .par_lines()
+            .filter_map(|line| {
+                let (key, form) = line.trim_end_matches('\r').split_once('\t')?;
+                // the lemma can contain `|`, the tag can not
+                let (lemma, tag) = key.rsplit_once('|')?;
+                Some((lemma, form, tag))
+            })
+            .collect();
+        lines.extend(added.iter().map(|[lemma, form, tag]| (lemma.as_str(), form.as_str(), tag.as_str())));
+        let mut needed: HashMap<&str, bool> = HashMap::new();
+        lines.retain(|(_, _, tag)| *needed.entry(*tag).or_insert_with(|| is_needed(tag)));
+        if !removed.is_empty() {
+            let is_removed = |(lemma, form, tag): &(&str, &str, &str)| {
+                removed.contains(&[lemma.to_string(), form.to_string(), tag.to_string()])
+            };
+            lines = lines.into_par_iter().filter(|line| !is_removed(line)).collect();
+        }
+        // the forms of a lemma have to keep their order
+        lines.par_sort_by(|(lemma, _, _), (other_lemma, _, _)| lemma.cmp(other_lemma));
+
+        let mut tag_ids: HashMap<&str, u16> = HashMap::new();
+        let mut entries = Vec::with_capacity(lines.len());
+        for (lemma, form, tag) in lines {
+            let next_id = u16::try_from(tag_ids.len()).expect("there are less than 65536 tags");
+            let tag_id = *tag_ids.entry(tag).or_insert(next_id);
+            if next_id == tag_id {
+                synthesizer.tags.push(tag.to_string());
+            }
+            entries.push((lemma, form, tag_id));
+        }
+        let compound_tags = crate::compile::compound_tags(&tag_ids);
+        synthesizer.forms = Inflections::with_compounds(&entries, compound_starts, compound_tags, true);
 
         synthesizer
     }
@@ -418,17 +390,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn manual_and_removed() {
-        let mut synth = Synthesizer::new(SynthesizerKind::Default);
-        synth.insert_manual("run".into(), "VBZ".into(), "runs".into());
-        synth.insert_removed("walk".into(), "VBP".into(), "walk".into());
-
-        assert_eq!(synth.lookup("run", "VBZ"), vec!["runs".to_string()]);
-        assert!(synth.lookup("walk", "VBP").is_empty());
-        assert_eq!(
-            synth.get_target_pos_tag(&["NN", "VBZ"], "XX"),
-            "VBZ".to_string()
-        );
+    fn target_tag() {
+        let synth = Synthesizer::new(SynthesizerKind::Default);
+        assert_eq!(synth.get_target_pos_tag(&["NN", "VBZ"], "XX"), "VBZ");
     }
 
     #[test]

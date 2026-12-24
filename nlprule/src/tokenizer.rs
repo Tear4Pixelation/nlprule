@@ -23,6 +23,8 @@ use std::{
 
 pub mod ar_stem;
 pub mod chunk;
+pub(crate) mod dutch;
+pub(crate) mod german;
 pub mod cjk;
 pub(crate) mod french;
 pub mod multiword;
@@ -320,12 +322,16 @@ impl Tokenizer {
             return None;
         }
 
-        let token_strs = self.get_token_ranges(sentence);
-        let n_token_strs = token_strs.len();
+        let is_word = |range: &std::ops::Range<usize>| !sentence[range.clone()].trim().is_empty();
+        let token_strs: Vec<_> = self.get_token_ranges(sentence).collect();
+        // a space after the sentence is not its end
+        let last_word = token_strs.iter().rposition(is_word);
 
         let mut tokens: Vec<_> = token_strs
+            .iter()
+            .cloned()
             .enumerate()
-            .filter(|(_, range)| !sentence[range.clone()].trim().is_empty())
+            .filter(|(_, range)| is_word(range))
             .map(|(i, range)| {
                 let byte_start = range.start;
                 let char_start = sentence[..byte_start].chars().count();
@@ -337,7 +343,7 @@ impl Tokenizer {
                 // LT JLanguageTool.analyzeText: `tokenArray[lastToken].setSentEnd()`
                 // — UNCONDITIONAL on the last non-whitespace token, punctuated
                 // or not (only trailing whitespace is skipped)
-                let is_sentence_end = i == n_token_strs - 1;
+                let is_sentence_end = Some(i) == last_word;
 
                 let is_french = self.lang_options.language == "fr";
                 let apostrophe_chunk = if is_french { french::apostrophe_chunk(token_text) } else { None };
@@ -347,6 +353,10 @@ impl Tokenizer {
                 };
                 let mut tags: Vec<_> = if is_french {
                     french::tags(&self.tagger, &word_text)
+                } else if self.tagger.lang_options().german && !is_sentence_start {
+                    let before = token_strs[..i].iter().map(|range| &sentence[range.clone()]);
+                    let after = token_strs[i + 1..].iter().map(|range| &sentence[range.clone()]);
+                    german::readings(&self.tagger, before, token_text, after)
                 } else {
                     self.tagger
                         .get_tags_with_options(

@@ -387,6 +387,15 @@ def _words_from_lines(text):
     return words
 
 
+def expand_german_phrases(text):
+    """Adds the forms which the flags in the phrases stand for, like LanguageTool's `German.prepareLineForSpeller`."""
+    for line in text.splitlines():
+        phrase, _, flags = line.partition("#")[0].strip().partition("/")
+        if phrase:
+            yield phrase
+            yield from (phrase + ending.lower() for ending in "ESN" if ending in flags)
+
+
 def make_filter_data(lang, lt_dir, resource_dir, dist_rules, out_dir, java, classpath):
     """Create the `filters/` directory with data for the runtime Java filters."""
     filters = out_dir / "filters"
@@ -410,6 +419,8 @@ def make_filter_data(lang, lt_dir, resource_dir, dist_rules, out_dir, java, clas
                 lines.append(path.read_text(encoding="utf-8", errors="replace"))
             else:
                 logging.warning("multitoken list missing: %s", path)
+        if lang == "de":
+            lines = expand_german_phrases("\n".join(lines))
         (filters / "multitoken.txt").write_text("\n".join(lines), encoding="utf-8")
 
     # speller vocabulary: tagger dump forms + dumped speller dicts + plain lists
