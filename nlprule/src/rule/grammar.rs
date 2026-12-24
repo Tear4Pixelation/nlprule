@@ -1,5 +1,5 @@
 use super::engine::composition::{GraphId, MatchGraph, MatchSentence};
-use super::synthesizer::Synthesizer as MorphSynthesizer;
+use super::synthesizer::{Synthesizer as MorphSynthesizer, SynthesizerKind};
 use crate::types::*;
 use crate::utils::{self, regex::Regex};
 use serde::{Deserialize, Serialize};
@@ -337,6 +337,9 @@ impl Match {
         let mut forms = vec![original.clone()];
 
         if let Some((regex, replacement)) = &self.regex_replacer {
+            if synth.map_or(false, |synth| synth.kind() == SynthesizerKind::Arabic) {
+                forms = vec![crate::tokenizer::ar_stem::remove_tashkeel(&original)];
+            }
             forms = forms
                 .into_iter()
                 .map(|form| regex.replace_all(&form, replacement))

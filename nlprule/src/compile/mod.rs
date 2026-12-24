@@ -186,6 +186,7 @@ pub fn compile(
         "en" => crate::rule::synthesizer::SynthesizerKind::English,
         "pl" => crate::rule::synthesizer::SynthesizerKind::Polish,
         "fr" => crate::rule::synthesizer::SynthesizerKind::French,
+        "ar" => crate::rule::synthesizer::SynthesizerKind::Arabic,
         _ => crate::rule::synthesizer::SynthesizerKind::Default,
     };
     let manual_synth_paths = [

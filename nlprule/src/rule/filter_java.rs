@@ -7298,8 +7298,20 @@ fn ar_get_enclitic(word: &str, postag: &str) -> String {
     }
 }
 
+/// `ArabicSynthesizer.correctTag`: the dictionary only has forms without conjunction and article, and with one pronoun
+pub(crate) fn ar_correct_tag(postag: &str) -> String {
+    let mut postag = postag.to_string();
+    if ar_is_noun(&postag) || ar_is_verb(&postag) {
+        postag = ar_set_flag(&postag, "CONJ", '-');
+    }
+    if ar_is_unattached_noun(&postag) {
+        postag = ar_set_flag(&postag, "PRONOUN", '-');
+    }
+    postag
+}
+
 /// `ArabicSynthesizer.correctStem`
-fn ar_correct_stem(stem: &str, postag: &str) -> String {
+pub(crate) fn ar_correct_stem(stem: &str, postag: &str) -> String {
     let mut correct_stem = stem.to_string();
     if ar_is_attached(postag) {
         correct_stem = correct_stem.strip_suffix('ه').unwrap_or(&correct_stem).to_string();

@@ -6,6 +6,7 @@
 //! The forms are stored as [Inflections], so multi-million-entry dictionaries
 //! (Portuguese has ~17M) stay small.
 
+use crate::rule::filter_java::{ar_correct_stem, ar_correct_tag};
 use crate::utils::{
     dictionary::Inflections,
     regex::Regex,
@@ -29,6 +30,8 @@ pub enum SynthesizerKind {
     Polish,
     /// FrenchSynthesizer: some forms of the dictionary are never used.
     French,
+    /// ArabicSynthesizer: conjunctions, prepositions and the article are not in the dictionary.
+    Arabic,
 }
 
 impl Default for SynthesizerKind {
@@ -109,6 +112,10 @@ impl Synthesizer {
                 Vec::new()
             }
         };
+        if self.kind == SynthesizerKind::Arabic {
+            let forms = synthesize(&ar_correct_tag(target)).into_iter();
+            return forms.map(|form| ar_correct_stem(&form, target)).collect();
+        }
         if self.kind != SynthesizerKind::Polish {
             return synthesize(target);
         }
@@ -233,6 +240,9 @@ impl Synthesizer {
     /// Mirrors `BaseSynthesizer.getPosTagCorrection` and its override for Polish, where a part of the tag can have
     /// several values ("nom.acc"), of which one is enough.
     pub fn pos_tag_correction(&self, pos_tag: String) -> String {
+        if self.kind == SynthesizerKind::Arabic {
+            return ar_correct_tag(&pos_tag);
+        }
         if self.kind != SynthesizerKind::Polish {
             return pos_tag;
         }
