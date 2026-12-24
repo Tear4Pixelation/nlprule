@@ -24,12 +24,12 @@ use std::{
 pub mod ar_stem;
 pub mod chunk;
 pub mod cjk;
-mod french;
+pub(crate) mod french;
 pub mod multiword;
 pub mod tag;
 pub(crate) mod sentences;
 mod ukrainian;
-mod words;
+pub(crate) mod words;
 
 use chunk::Chunker;
 use multiword::MultiwordTagger;

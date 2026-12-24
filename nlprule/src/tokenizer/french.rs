@@ -31,7 +31,7 @@ pub(super) fn apostrophe_chunk(word: &str) -> Option<&'static str> {
     }
 }
 
-pub(super) fn tags<'t>(tagger: &'t Tagger, word: &str) -> Vec<WordData<'t>> {
+pub(crate) fn tags<'t>(tagger: &'t Tagger, word: &str) -> Vec<WordData<'t>> {
     let tags = tags_of_spelling(tagger, word);
     if tags.is_empty() && word.to_lowercase().contains("oe") {
         return tags_of_spelling(tagger, &word.replace("oe", "œ").replace("OE", "Œ"));

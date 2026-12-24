@@ -196,7 +196,7 @@ fn add_compound(word: &str, tagger: &Tagger, tokens: &mut Vec<String>) {
 }
 
 /// Splits a sentence into words, separators and whitespace, in the way of the language.
-pub(super) fn split(text: &str, language: &str, tagger: &Tagger) -> Vec<Range<usize>> {
+pub(crate) fn split(text: &str, language: &str, tagger: &Tagger) -> Vec<Range<usize>> {
     let tokens = match language {
         "ar" => split_at_any(text, &format!("{}،؟؛-", SEPARATORS)),
         "be" => split_at(text, |char| SEPARATORS.contains(char) && !"'’".contains(char))

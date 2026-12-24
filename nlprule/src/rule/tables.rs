@@ -10,6 +10,7 @@ use crate::rule::filter_data::SpellerDict;
 use crate::rule::german::Immunization;
 use crate::rule::synthesizer::Synthesizer;
 use crate::rule::Exceptions;
+use crate::tokenizer::{french, tag::Tagger};
 use crate::types::*;
 use crate::utils::{apply_to_first, dictionary::Dictionary, regex::Regex};
 use serde::{Deserialize, Serialize};
@@ -403,7 +404,7 @@ impl TableRule {
                 });
                 if let Some((last, text, spellings, key)) = found {
                     let span = span_of(tokens[words[0]], tokens[last]);
-                    let replacements = self.compound_spellings(text, spellings, &key, resources);
+                    let replacements = self.compound_spellings(text, spellings, &key, resources, sentence.tagger());
                     if !replacements.is_empty() && !words.iter().any(|index| *index <= last && immunization.contains(*index)) {
                         let start = span.byte().start;
                         if last_start != Some(start) {
@@ -428,7 +429,14 @@ impl TableRule {
     }
 
     /// The correct spellings of a compound, unless `text` is already one of them.
-    fn compound_spellings(&self, text: &str, spellings: u8, key: &str, resources: Resources) -> Vec<String> {
+    fn compound_spellings(
+        &self,
+        text: &str,
+        spellings: u8,
+        key: &str,
+        resources: Resources,
+        tagger: &Tagger,
+    ) -> Vec<String> {
         if spellings & HYPHEN != 0 && !text.contains(' ') {
             return Vec::new();
         }
@@ -454,6 +462,8 @@ impl TableRule {
             }
         }
         let is_known = |word: &String| match resources.speller.filter(|_| self.has("checks_spelling")) {
+            // the French rule only asks the tagger
+            _ if resources.language == "fr" => !french::tags(tagger, word).is_empty(),
             Some(speller) => !speller.is_prohibited(word) && (speller.is_known(word) || parts_known(word, speller)),
             None => true,
         };

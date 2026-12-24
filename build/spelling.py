@@ -78,6 +78,15 @@ LANGUAGES = {
     "it": {"dictionaries": [("MORFOLOGIK_RULE_IT_IT", "it/hunspell/it_IT")], **default_files("it")},
     "ro": {"dictionaries": [("MORFOLOGIK_RULE_RO_RO", "ro/hunspell/ro_RO")], **default_files("ro")},
     "ast": {"dictionaries": [("MORFOLOGIK_RULE_AST", "ast/hunspell/ast_ES")], **default_files("ast")},
+    "fr": {
+        "dictionaries": [("FR_SPELLING_RULE", "fr/french")],
+        **default_files("fr"),
+        "tags": ("Z", "N"),
+        "accepts_tagged": True,
+    },
+    "pl": {"dictionaries": [("MORFOLOGIK_RULE_PL_PL", "pl/hunspell/pl_PL")], **default_files("pl")},
+    "br": {"dictionaries": [("MORFOLOGIK_RULE_BR_FR", "br/hunspell/br_FR")], **default_files("br"), "accepts_tagged": True},
+    "ga": {"dictionaries": [("MORFOLOGIK_RULE_GA_IE", "ga/hunspell/ga_IE")], **default_files("ga")},
     "gl": {"dictionaries": [("HUNSPELL_RULE", "gl/hunspell/gl_ES")], **default_files("gl")},
 }
 LANGUAGES["es"]["words"].append("es/multiwords.txt")
@@ -215,8 +224,8 @@ def make_spelling(lt_dir, resources, build_dir, code):
     for name in settings["words"]:
         for line in resources.lines(name):
             form, *tag = [part.strip() for part in re.split("[\t;]", line)]
-            if code in ("es", "ca", "pt") and tag:
-                if tag[0].startswith(settings["tags"]) and not (code == "ca" and form in CATALAN_EXCEPTIONS):
+            if code in ("es", "ca", "pt", "fr") and tag:
+                if (tag[0].startswith(settings["tags"]) or (code == "fr" and tag[0] == "A")) and not (code == "ca" and form in CATALAN_EXCEPTIONS):
                     plain.add(form)
             elif not (code == "ca" and form in CATALAN_EXCEPTIONS):
                 plain.add(line)

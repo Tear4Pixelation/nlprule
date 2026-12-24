@@ -1,8 +1,9 @@
 //! What the spell checkers of single languages add: the order of the suggestions and additional ones. Ports of
-//! `MorfologikSpanishSpellerRule`, `MorfologikCatalanSpellerRule`, `MorfologikItalianSpellerRule` and
-//! `MorfologikPortugueseSpellerRule` of [LanguageTool](https://languagetool.org) (LGPL 2.1 or later).
+//! `MorfologikSpanishSpellerRule`, `MorfologikCatalanSpellerRule`, `MorfologikItalianSpellerRule`,
+//! `MorfologikPortugueseSpellerRule`, `MorfologikFrenchSpellerRule` and `MorfologikPolishSpellerRule` of [LanguageTool](https://languagetool.org) (LGPL 2.1 or later).
 
 use super::*;
+use crate::tokenizer::french;
 
 macro_rules! regex {
     ($pattern:expr) => {{
@@ -43,16 +44,27 @@ const CATALAN_FINAL_PRONOUNS: &str = "losels losles nosels nosles vosels vosens 
     ne ns se te us mi nosi losi si lis";
 const MAX_CATALAN_WEIGHT_DIFFERENCE: i32 = 10;
 
+const FRENCH_FIRST_WORDS: &str = "non en a le la les pour de du des un une mon ma mes ton ta tes son sa ses leur leurs \
+    ce cet";
+const FRENCH_PREFIXES: &str = "agro anti archi auto aéro cardio co cyber demi ex extra géo hospitalo hydro hyper hypo \
+    infra inter macro mega meta mi micro mini mono multi musculo méga méta néo omni pan para pluri poly post prim pro \
+    proto pré pseudo psycho péri re retro ré semi simili socio super supra sus trans tri télé ultra uni vice éco";
+const FRENCH_WORDS_BEFORE_DIGITS: &str = "et ou de en à aux des";
+/// How many similar words are tried for a word without its apostrophe or hyphen
+const MAX_FRENCH_ATTEMPTS: usize = 7;
+
+/// Prefixes which are never split from a word
+const POLISH_PREFIXES: &str = "arcy neo pre anty eks bez beze ekstra hiper infra kontr maksi midi między mini nad nade \
+    około ponad post pro przeciw pseudo super śród ultra wice wokół wokoło";
+/// Endings which are no words
+const POLISH_ENDINGS: &str = "ami ach e ego em emu ie im m om owie owi ze";
+
 fn is_in(words: &str, word: &str) -> bool {
     words.split_whitespace().any(|other| other == word)
 }
 
 fn has_tag(tagger: &Tagger, word: &str, is_wanted: impl Fn(&str) -> bool) -> bool {
     tagger.get_tags(word).any(|reading| is_wanted(reading.pos().as_str()))
-}
-
-fn is_known(tagger: &Tagger, word: &str) -> bool {
-    has_tag(tagger, word, |tag| !tag.is_empty())
 }
 
 /// Splits "holaMundo", `splitCamelCase`
@@ -79,9 +91,37 @@ fn count_same_letters(replacements: &[Replacement], normalized_word: &str) -> us
 }
 
 impl Spelling {
-    /// `getAdditionalTopSuggestions`
-    pub(super) fn first_replacements(&self, word: &str, tagger: &Tagger) -> Option<String> {
+    /// `tokenizingPattern`: the parts of a word which are checked on their own, with their position
+    pub(super) fn parts<'t>(&self, word: &'t str) -> Vec<(usize, &'t str)> {
+        let separators: Vec<(usize, usize)> = match self.language.as_str() {
+            "br" | "ga" => word.match_indices('-').map(|(start, _)| (start, start + 1)).collect(),
+            "pl" => {
+                static PREFIX: Lazy<Regex> = Lazy::new(|| Regex::new("(?:[Qq]uasi|[Nn]iby)-".to_string()));
+                PREFIX.find_iter(word).map(|found| (found.start(), found.end())).collect()
+            }
+            _ => Vec::new(),
+        };
+        let mut parts = Vec::new();
+        let mut start = 0;
+        for (end, next) in separators {
+            parts.push((start, &word[start..end]));
+            start = next;
+        }
+        parts.push((start, &word[start..]));
+        parts
+    }
+
+    fn is_known(&self, tagger: &Tagger, word: &str) -> bool {
         match self.language.as_str() {
+            "fr" => !french::tags(tagger, word).is_empty(),
+            _ => has_tag(tagger, word, |tag| !tag.is_empty()),
+        }
+    }
+
+    /// `getAdditionalTopSuggestions`
+    pub(super) fn first_replacements(&self, word: &str, tagger: &Tagger) -> Vec<String> {
+        let replacement = match self.language.as_str() {
+            "fr" => return self.french_replacements(word, tagger),
             "es" => self.split_word_and_number(word, tagger, SPANISH_WORDS_BEFORE_DIGITS, 1),
             "ca" => self
                 .split_word_and_number(word, tagger, CATALAN_WORDS_BEFORE_DIGITS, 2)
@@ -93,7 +133,8 @@ impl Spelling {
                 Some(abbreviation).filter(|_| is_abbreviation)
             }
             _ => None,
-        }
+        };
+        replacement.into_iter().collect()
     }
 
     /// Splits "holaMundo" and "hola2"
@@ -114,7 +155,7 @@ impl Spelling {
         let start = word.trim_end_matches(char::is_numeric);
         let is_split = !start.is_empty()
             && start.len() < word.len()
-            && is_known(tagger, start)
+            && self.is_known(tagger, start)
             && (start.chars().count() > 2 || is_in(short_words, &start.to_lowercase()));
         Some(format!("{} {}", start, &word[start.len()..])).filter(|_| is_split)
     }
@@ -124,6 +165,7 @@ impl Spelling {
         match self.language.as_str() {
             "es" => order_spanish(replacements, word, tagger),
             "ca" => order_catalan(replacements, word, tagger),
+            "fr" => order_french(replacements, word),
             "it" => {
                 let texts: HashSet<String> =
                     replacements.iter().map(|replacement| replacement.text.clone()).collect();
@@ -393,4 +435,141 @@ fn catalan_with_punctuation(word: &str, tagger: &Tagger) -> Option<String> {
         return Some(format!("{}'{}", &lower[..1], with_pronouns(infinitive)));
     }
     None
+}
+
+impl Spelling {
+    /// Units, two words written together, and words without their apostrophe or hyphen: "lhomme", "estil"
+    fn french_replacements(&self, word: &str, tagger: &Tagger) -> Vec<String> {
+        if word == "voulai" {
+            return vec!["voulais".to_string(), "voulait".to_string()];
+        }
+        let lower = word.to_lowercase();
+        if matches!(lower.as_str(), "mm2" | "cm2" | "dm2" | "m2" | "km2" | "mm3" | "cm3" | "dm3" | "m3" | "km3") {
+            return vec![lower.replace('2', "²").replace('3', "³")];
+        }
+        if let Some(split) = self.split_word_and_number(word, tagger, FRENCH_WORDS_BEFORE_DIGITS, 2) {
+            return vec![split];
+        }
+
+        // the pattern of the word, that of the tag, the group with this tag and the text between the groups
+        static PATTERNS: Lazy<Vec<(Regex, Regex, usize, &str)>> = Lazy::new(|| {
+            let patterns = [
+                ("([lnts])(h?[aeiouàéèíòóú].*[^è])", "V .*(ind|sub).*", 2, "'"),
+                ("(m)(h?[aeiouàéèíòóú].*[^è])", "V .* [123] s|V .* [23] p", 2, "'"),
+                ("(c)([eiéèê].*)", "V .* 3 s", 2, "'"),
+                ("([lntsmd]|nous|vous)(h?[aeiouàéèíòóú].*[^è])", "V.* inf", 2, "'"),
+                ("([ld])(h?[aeiouàéèíòóú]...+)", "[NJZ] .* (s|sp)|V .inf|V .*ppa.* s", 2, "'"),
+                ("(d)(h?[aeiouàéèíòóú].+)", "[NJZ] .* (p|sp)|V .*ppa.* p", 2, "'"),
+                (r"([\p{L}]+)[’']?(moi|toi|le|la|lui|nous|vous|les|leur|y|en)", "V.* imp .*", 1, "-"),
+                (r"([\p{L}]+[^e])[’']?(je)", "V .*(ind).* 1 s", 1, "-"),
+                (r"([\p{L}]+)[’']?(tu)", "V .*(ind).* 2 s", 1, "-"),
+                (r"([\p{L}]+[^aeiou])[’']?(il|elle|ce|on)", "V .*(ind).* 3 s", 1, "-"),
+                (r"([\p{L}]+)[’']?(nous)", "V .*(ind).* 1 p", 1, "-"),
+                (r"([\p{L}]+)[’']?(vous)", "V .*(ind).* 2 p", 1, "-"),
+                (r"([\p{L}]+)[’']?(ils|elles)", "V .*(ind).* 3 p", 1, "-"),
+            ];
+            let anchored = |pattern: &str| Regex::new(format!(r"\A(?:{})\z", pattern));
+            patterns
+                .iter()
+                .map(|(word, tag, group, separator)| {
+                    (anchored(&format!("(?i){}", word)), anchored(tag), *group, *separator)
+                })
+                .collect()
+        });
+
+        let mut replacements = Vec::new();
+        for (word_regex, tag_regex, tagged_group, separator) in PATTERNS.iter() {
+            let split = |word: &str| -> Option<(String, String)> {
+                let groups = word_regex.captures(word)?;
+                Some((groups.get(1)?.as_str().to_string(), groups.get(2)?.as_str().to_string()))
+            };
+            let separated = |(first, second): &(String, String)| {
+                let tagged = if *tagged_group == 1 { first } else { second };
+                let has_tag = french::tags(tagger, tagged).iter().any(|reading| tag_regex.is_match(reading.pos().as_str()));
+                Some(format!("{}{}{}", first, separator, second)).filter(|_| has_tag)
+            };
+            let parts = match split(word) {
+                Some(parts) => parts,
+                None => continue,
+            };
+            if let Some(replacement) = separated(&parts) {
+                replacements.push(replacement);
+                continue;
+            }
+            // the other part can also be misspelled
+            let (first, second) = parts;
+            let similar = match tagged_group {
+                1 => self.weighted(&first, 1),
+                _ => self.weighted(&second, 1),
+            };
+            replacements.extend(similar.into_iter().take(MAX_FRENCH_ATTEMPTS).filter_map(|candidate| {
+                let word = match tagged_group {
+                    1 => format!("{}{}", candidate.word, second),
+                    _ => format!("{}{}", first, candidate.word),
+                };
+                separated(&split(&word)?)
+            }));
+        }
+        replacements
+    }
+
+    /// `getRuleMatches` of `MorfologikPolishSpellerRule`
+    pub(super) fn check_polish_word(&self, word: &str, mut found: Match, tagger: &Tagger) -> Option<Match> {
+        if !self.is_prohibited(word) && (!self.is_misspelled(word) || self.is_polish_compound(word, tagger)) {
+            return None;
+        }
+        let lower = word.to_lowercase();
+        found.replacements = if self.is_misspelled(&lower) {
+            let is_ending = |text: &str| text.split(' ').nth(1).map_or(false, |second| is_in(POLISH_ENDINGS, second));
+            let similar = self.weighted(word, 1).into_iter().map(|candidate| candidate.word);
+            similar.filter(|text| !is_ending(text)).collect()
+        } else {
+            vec![lower]
+        };
+        Some(found)
+    }
+
+    /// Whether this is a word with a prefix, or an adjective like "białozielony", `isNotCompound`
+    fn is_polish_compound(&self, word: &str, tagger: &Tagger) -> bool {
+        word.char_indices().skip(2).any(|(index, _)| {
+            let (first, second) = word.split_at(index);
+            if is_in(POLISH_PREFIXES, &first.to_lowercase())
+                && !self.is_misspelled(second)
+                && second.chars().count() > first.chars().count()
+            {
+                return true;
+            }
+            let has_first = |tag: &str| has_tag(tagger, first, |other| other == tag);
+            (has_first("adja") || (has_first("num:comp") && !has_first("adv")))
+                && has_tag(tagger, second, |tag| tag.contains("adj:"))
+        })
+    }
+}
+
+fn order_french(replacements: Vec<Replacement>, word: &str) -> Vec<Replacement> {
+    let normalized_word = normalized(word);
+    let count = replacements.len();
+    let mut ordered: Vec<Replacement> = Vec::new();
+    for (i, replacement) in replacements.into_iter().enumerate() {
+        let text = replacement.text.to_lowercase();
+        let parts: Vec<&str> = text.split(' ').collect();
+        let is_split_prefix = parts.len() == 2 && is_in(FRENCH_PREFIXES, parts[0]);
+        let is_letter = parts[0].chars().count() == 1 && !matches!(parts[0], "a" | "à" | "y");
+        let is_rare = text.ends_with('è') && !matches!(text.as_str(), "burkinabè" | "koinè" | "épistémè");
+        if is_split_prefix || is_letter || is_rare {
+            continue;
+        }
+        let same_letters = count_same_letters(&ordered, &normalized_word);
+        let is_frequent_split =
+            parts.len() == 2 && is_in(FRENCH_FIRST_WORDS, parts[0]) && parts[1].chars().count() > 1;
+        let index = if is_frequent_split || normalized(&text) == normalized_word {
+            same_letters
+        } else if i > 1 && count > 2 && text.replace(['\'', '-'], "") == word.to_lowercase() {
+            same_letters.max(1)
+        } else {
+            ordered.len()
+        };
+        ordered.insert(index.min(ordered.len()), replacement);
+    }
+    ordered
 }
