@@ -4,6 +4,7 @@
 //!
 //! The words and settings are written by `build/spelling.py`. Languages without them use the older speller in `builtins`.
 
+mod dutch;
 mod languages;
 mod search;
 
@@ -65,6 +66,8 @@ pub(crate) struct Spelling {
     /// Corrections of words, separated by tabs. The first character of the word is "=" if there are no other ones, "+"
     /// if they are before the other ones, and "~" if this is also so for other casings of the word
     corrections: Dictionary,
+    /// The parts of Dutch compounds, which are not in `words`
+    compound_parts: Dictionary,
 }
 
 /// `spelling.json` in the build directory
@@ -85,12 +88,14 @@ struct Source {
     dialects: Vec<Vec<(String, String)>>,
     #[serde(default)]
     corrections: Vec<(String, String)>,
+    #[serde(default)]
+    compound_parts: Vec<(String, String)>,
 }
 
 #[cfg(feature = "compile")]
 impl Spelling {
     /// Creates the spell checker from `spelling.json` and the lines of `spelling.txt`: a word, a tab and for each variant
-    /// two hexadecimal digits with its value, in ascending order.
+    /// two hexadecimal digits with its value, in ascending order. Dutch words have two more, see [dutch].
     pub(crate) fn from_files(json: &str, words: &str) -> Result<Self, serde_json::Error> {
         let source: Source = serde_json::from_str(json)?;
         let set = |words: Vec<String>| Dictionary::new(words.into_iter().map(|word| (word, vec![1])));
@@ -102,6 +107,10 @@ impl Spelling {
             });
             Some((word, values.collect::<Option<Vec<_>>>()?))
         });
+        let mut entries: Vec<_> = entries.collect();
+        if !source.compound_parts.is_empty() {
+            dutch::remove_compounds(&mut entries, &source.compound_parts);
+        }
         let texts = |pairs: Vec<(String, String)>| {
             Dictionary::new(pairs.into_iter().map(|(wrong, correct)| (wrong, correct.into_bytes())))
         };
@@ -111,12 +120,13 @@ impl Spelling {
             variant: 0,
             accepts_tagged: source.accepts_tagged,
             accepts_phrases: source.accepts_phrases,
-            words: Dictionary::from_sorted(entries),
+            words: Dictionary::from_sorted(entries.into_iter()),
             prohibited: set(source.prohibited),
             not_suggested: set(source.not_suggested),
             abbreviations: set(source.abbreviations),
             dialects: source.dialects.into_iter().map(texts).collect(),
             corrections: texts(source.corrections),
+            compound_parts: dutch::parts(&source.compound_parts),
         })
     }
 }
@@ -200,7 +210,7 @@ impl Spelling {
         let is_compound = self.language == "en"
             && word.contains('-')
             && word.split('-').all(|part| part.is_empty() || !self.is_misspelled(part));
-        !is_other_casing && !is_compound
+        !is_other_casing && !is_compound && !(self.language == "nl" && self.is_dutch_compound(word))
     }
 
     pub(crate) fn is_prohibited(&self, word: &str) -> bool {
@@ -278,6 +288,9 @@ impl Spelling {
             let mut found: Vec<_> = similar.iter().filter(|candidate| contains(&candidate.word)).cloned().collect();
             if !contains(word) {
                 found.extend(self.split(word, contains));
+            }
+            if flags == FREQUENCY && self.language == "nl" && max_distance == 1 {
+                found.extend(self.similar_compounds(word));
             }
             for candidate in with_casing_of(word, found) {
                 if seen.insert(candidate.word.clone()) && candidate.word != word {
@@ -414,6 +427,9 @@ impl Spelling {
             return None;
         }
         if !self.is_misspelled(word) && !self.is_prohibited(word) {
+            return None;
+        }
+        if self.language == "nl" && self.accepts_dutch(word, tagger) {
             return None;
         }
         // this was already corrected together with the previous word

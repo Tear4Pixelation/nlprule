@@ -2,7 +2,6 @@
 //! representation. Currently: `UppercaseSentenceStartRule` (LT 6.5) and its
 //! Ukrainian subclass `UkrainianUppercaseSentenceStartRule`.
 
-use crate::rule::dutch;
 use crate::types::{Sentence, Span, Suggestion};
 use crate::utils::regex::Regex;
 use once_cell::sync::Lazy;
@@ -810,9 +809,6 @@ pub(crate) fn morfologik_spelling(
         if speller.is_known(word) && !prohibited {
             continue;
         }
-        if lang == "nl" && !prohibited && dutch::is_accepted(word, speller, sentence.tagger()) {
-            continue;
-        }
         // default options of Morfologik's `Speller`, which the dictionaries for nl and pt disable
         if !prohibited
             && !matches!(lang, "nl" | "pt")
@@ -844,13 +840,7 @@ pub(crate) fn morfologik_spelling(
             1
         };
         let mut replacements: Vec<String> = Vec::new();
-        let mut candidates = speller.suggest(word, max_distance);
-        if lang == "nl" {
-            // most compounds are not in the vocabulary, so they are not found there
-            let nearest = speller.suggest(word, 1);
-            candidates = nearest.into_iter().chain(dutch::correct_compound(word, speller)).chain(candidates).collect();
-        }
-        for candidate in candidates {
+        for candidate in speller.suggest(word, max_distance) {
             if speller.is_prohibited(&candidate) {
                 continue;
             }

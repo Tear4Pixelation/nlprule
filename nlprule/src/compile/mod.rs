@@ -186,8 +186,8 @@ pub fn compile(
 
     // the compounds of other languages are only looked up by the speller
     let compound_starts: std::collections::HashSet<String> = if lang_code.trim() == "nl" {
-        let compounds = fs::read_to_string(paths.speller_wordlist_path.with_file_name("compounds.txt"))?;
-        compounds.lines().filter_map(|line| Some(line.strip_prefix("starts\t")?.to_string())).collect()
+        let starts = fs::read_to_string(paths.speller_wordlist_path.with_file_name("compound_starts.txt"))?;
+        starts.lines().map(|start| start.to_string()).collect()
     } else {
         Default::default()
     };
@@ -212,6 +212,8 @@ pub fn compile(
                 &manual_synth_paths,
                 synth_kind,
                 &compound_starts,
+                // no Dutch rule asks for forms of names and the like
+                if lang_code.trim() == "nl" { &["WKW", "BNW", "ZNW"] } else { &[] },
             )
         },
     );
@@ -323,7 +325,6 @@ fn build_filter_data(
 ) -> crate::rule::filter_data::FilterData {
     use crate::rule::{
         compound::{MIDDLE, START},
-        dutch,
         filter_data::*,
     };
     use std::collections::HashMap;
@@ -360,19 +361,12 @@ fn build_filter_data(
         let mut compound_parts: HashMap<String, u8> = HashMap::new();
         for (list, part) in read("compounds.txt").lines().filter_map(|line| line.split_once('\t')) {
             match list {
-                "starts" if lang_code == "nl" => *compound_parts.entry(part.to_string()).or_default() |= dutch::START,
-                "hyphen_starts" => *compound_parts.entry(part.to_string()).or_default() |= dutch::HYPHEN_START,
-                "directions" => *compound_parts.entry(part.to_string()).or_default() |= dutch::DIRECTION,
-                "abbreviations" => {
-                    *compound_parts.entry(part.to_uppercase()).or_default() |= dutch::WRONG_ABBREVIATION;
-                    *compound_parts.entry(part.to_string()).or_default() |= dutch::ABBREVIATION;
-                }
                 "starts" => *compound_parts.entry(part.to_lowercase()).or_default() |= START,
                 "middles" => *compound_parts.entry(part.to_lowercase()).or_default() |= MIDDLE,
                 _ => {}
             }
         }
-        let mut speller = SpellerDict::new(words, &compound_parts, lang_code == "nl");
+        let mut speller = SpellerDict::new(words, &compound_parts);
         speller.set_replacement_pairs(&read("replacement_pairs.txt"));
         speller.set_corrections(&read("corrections.txt"));
         speller.prohibit(read("prohibit.txt").lines());

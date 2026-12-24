@@ -13,7 +13,6 @@ use std::collections::HashSet;
 use std::fmt;
 
 pub(crate) mod compound;
-pub(crate) mod dutch;
 pub mod filter_data;
 pub mod filter_java;
 pub(crate) mod disambiguation;

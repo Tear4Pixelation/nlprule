@@ -258,13 +258,13 @@ mod build {
         ///
         /// # Arguments
         /// * `tags`: The tags which the last part of a compound can have.
-        /// * `keeps_forms`: Whether the forms have to follow from the last part too, unless the compound is its only
-        /// form. Without this, only the tags have to be the same.
+        /// * `are_lemmas`: Whether the entries are lemmas with their inflected forms. Then a compound can have more forms
+        /// than in the entries, and those which are equal to the lemma do not count.
         pub fn with_compounds(
             entries: &[(&str, &str, u16)],
             starts: &HashSet<String>,
             tags: Vec<u16>,
-            keeps_forms: bool,
+            are_lemmas: bool,
         ) -> Self {
             if starts.is_empty() {
                 return Self::new(entries);
@@ -277,7 +277,7 @@ mod build {
                 rest = &rest[end..];
             }
             let by_word: FastHashMap<&str, usize> = words.iter().enumerate().map(|(i, word)| (word[0].0, i)).collect();
-            let all_forms: HashSet<&str> = if keeps_forms {
+            let all_forms: HashSet<&str> = if are_lemmas {
                 entries.iter().filter(|(_, _, tag)| tags.contains(tag)).map(|(_, form, _)| *form).collect()
             } else {
                 HashSet::new()
@@ -302,18 +302,15 @@ mod build {
                     let has_tags = |all: &[u16], other: &[u16]| all.iter().all(|tag| other.contains(tag));
                     let expected: Vec<u16> = words[*i].iter().map(|(_, _, tag)| *tag).collect();
                     let found: Vec<u16> = forms.iter().map(|(_, tag)| *tag).collect();
-                    let has_forms = || {
-                        words[*i].iter().all(|(_, form, tag)| {
-                            forms.iter().any(|(other, other_tag)| form == other && tag == other_tag)
-                        })
-                    };
+                    let has_forms =
+                        || !forms.is_empty() && words[*i].iter().all(|(word, form, tag)| word == form || found.contains(tag));
                     let is_only_form = || {
                         let word = words[*i][0].0;
                         let mut splits = word.char_indices().map(|(index, _)| word.split_at(index));
                         words[*i].iter().all(|(word, form, _)| word == form)
                             && splits.any(|(start, end)| starts.contains(start) && all_forms.contains(end))
                     };
-                    if keeps_forms {
+                    if are_lemmas {
                         has_forms() || is_only_form()
                     } else {
                         !forms.is_empty() && has_tags(&expected, &found) && has_tags(&found, &expected)
@@ -326,11 +323,19 @@ mod build {
             }
             let stored = words.iter().zip(&is_stored).filter(|(_, is_stored)| **is_stored);
             let stored: Vec<_> = stored.flat_map(|(word, _)| word.iter().copied()).collect();
-            Inflections {
+            let inflections = Inflections {
                 compound_starts: Dictionary::new(starts.iter().map(|start| (start.clone(), vec![1]))),
                 compound_tags: tags,
                 ..Self::new(&stored)
-            }
+            };
+            log::info!(
+                "Stored {} of {} words in {} classes with {} edits, the others are compounds.",
+                is_stored.iter().filter(|is_stored| **is_stored).count(),
+                words.len(),
+                inflections.classes.len(),
+                inflections.edits.len(),
+            );
+            inflections
         }
 
         /// Builds the inflections from words with one of their forms and its tag. All forms of a word have to follow
