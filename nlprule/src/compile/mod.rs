@@ -14,7 +14,7 @@ use crate::{
     rules::Rules,
     tokenizer::{
         chunk::Chunker, multiword::MultiwordTagger, sentences::SentenceSplitter, tag::Tagger,
-        ukrainian::UkrainianData, Tokenizer,
+        esperanto::EsperantoWords, ukrainian::UkrainianData, Tokenizer,
     },
     utils::codec,
 };
@@ -172,6 +172,11 @@ pub fn compile(
     )?;
     let mut rule_tags = multiword_tagger.tags();
     rule_tags.extend(added_tags(&fs::read_to_string(&paths.disambiguation_path)?));
+    let esperanto = match lang_code.trim() {
+        "eo" => Some(EsperantoWords::from_dir(&paths.java_data_path)?),
+        _ => None,
+    };
+    rule_tags.extend(esperanto.iter().flat_map(|words| words.tags()));
 
     // the synthesizer is used to inflect lemmas in suggestions. It is built from the synth dictionary dump and the manual
     // addition / removal lists
@@ -231,6 +236,7 @@ pub fn compile(
         },
     );
     let (mut tagger, words) = tagger?;
+    tagger.esperanto = esperanto.map(Box::new);
     if lang_code.trim() == "uk" {
         tagger.ukrainian = Some(Box::new(UkrainianData::from_dir(&paths.java_data_path)?));
     }

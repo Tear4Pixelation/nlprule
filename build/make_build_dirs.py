@@ -761,11 +761,16 @@ def make_build_dir(lang, lt_dir, out_root, java, classpath, keep_going):
 
     make_filter_data(lang, lt_dir, resource_dir, dist_rules, out_dir, java, classpath)
 
-    # lists which the Ukrainian tagger and disambiguation use in code
+    # lists which the taggers and disambiguation use in code
     if lang == "uk":
         (out_dir / "java").mkdir(exist_ok=True)
         for name in UKRAINIAN_LISTS:
             copyfile(resource_dir / f"{name}.txt", out_dir / "java" / f"{name}.txt")
+    if lang == "eo":
+        (out_dir / "java").mkdir(exist_ok=True)
+        copyfile(resource_dir / "manual-tagger.txt", out_dir / "java" / "manual-tagger.txt")
+        for name in ["verb-tr.txt", "verb-ntr.txt", "root-ant-at.txt"]:
+            copyfile(dist_rules / name, out_dir / "java" / name)
     # LanguageTool has a statistical chunker only for English
     if lang == "en":
         write_chunker(out_dir / "chunker.json", lt_dir)

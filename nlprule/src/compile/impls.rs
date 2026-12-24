@@ -193,6 +193,7 @@ impl Tagger {
             tag_store,
             lang_options,
             ukrainian: None,
+            esperanto: None,
         };
         Ok((tagger, words))
     }
