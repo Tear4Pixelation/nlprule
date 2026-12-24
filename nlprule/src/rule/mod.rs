@@ -24,6 +24,8 @@ pub(crate) mod index;
 pub(crate) mod post_filter;
 pub(crate) mod priorities;
 pub mod regex_rule;
+pub(crate) mod replace;
+pub(crate) mod spelling;
 pub mod synthesizer;
 pub(crate) mod text;
 
@@ -549,6 +551,8 @@ impl<'a, 't> Iterator for Suggestions<'a, 't> {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Rule {
     pub(crate) id: Index,
+    /// Index in [Rules::variants](crate::Rules::variants) if the rule is only for one variant of the language.
+    pub(crate) variant: Option<u8>,
     pub(crate) engine: Engine,
     pub(crate) examples: Vec<Example>,
     pub(crate) suggesters: Vec<grammar::Synthesizer>,

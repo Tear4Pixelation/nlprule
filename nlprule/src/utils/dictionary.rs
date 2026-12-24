@@ -126,8 +126,9 @@ const THREE_BYTES: u8 = 255;
 #[cfg(any(feature = "compile", test))]
 mod build {
     use super::*;
-    use crate::utils::automaton::build::Builder;
-    use std::{collections::HashMap, convert::TryFrom};
+    use crate::utils::automaton::build::{Builder, FastHashMap};
+    use rayon::prelude::*;
+    use std::convert::TryFrom;
 
     /// Encodes a number, small ones as only one byte. No encoded number is the start of another one.
     fn encode_number(number: u32) -> Vec<u8> {
@@ -143,7 +144,7 @@ mod build {
     }
 
     /// Computes the edit from one string to another.
-    fn edit(from: &str, to: &str) -> (u16, String) {
+    fn edit<'a>(from: &str, to: &'a str) -> (u16, &'a str) {
         let common: usize = from
             .chars()
             .zip(to.chars())
@@ -152,10 +153,10 @@ mod build {
             .sum();
         let cut = from.len() - common;
         if common == 0 {
-            (u16::MAX, to.to_string())
+            (u16::MAX, to)
         } else {
             let cut = u16::try_from(cut).expect("words are short");
-            (cut, to[common..].to_string())
+            (cut, &to[common..])
         }
     }
 
@@ -174,8 +175,22 @@ mod build {
             entries.sort_unstable();
             entries.dedup();
 
-            let mut builder = Builder::new();
+            let mut builder = Builder::default();
             for entry in entries {
+                builder.insert(&entry);
+            }
+            Dictionary(builder.finish())
+        }
+
+        /// Builds a dictionary from pairs in ascending order of the bytes of the keys.
+        pub fn from_sorted<'a>(entries: impl Iterator<Item = (&'a str, Vec<u8>)>) -> Self {
+            let mut builder = Builder::default();
+            let mut entry = Vec::new();
+            for (key, value) in entries {
+                entry.clear();
+                entry.extend_from_slice(key.as_bytes());
+                entry.push(SEPARATOR);
+                entry.extend(value);
                 builder.insert(&entry);
             }
             Dictionary(builder.finish())
@@ -183,29 +198,31 @@ mod build {
     }
 
     impl Inflections {
-        /// Builds the inflections from the forms of each word with their tags.
-        pub fn new(words: impl IntoIterator<Item = (String, Vec<(String, u16)>)>) -> Self {
-            let mut edit_ids = HashMap::new();
-            let mut class_ids: HashMap<Vec<(u32, u16)>, u32> = HashMap::new();
+        /// Builds the inflections from words with one of their forms and its tag. All forms of a word have to follow
+        /// each other.
+        pub fn new(entries: &[(&str, &str, u16)]) -> Self {
+            let mut edit_ids: FastHashMap<(u16, &str), u32> = Default::default();
+            let mut class_ids: FastHashMap<Vec<(u32, u16)>, u32> = Default::default();
             let mut counts: Vec<u32> = Vec::new();
-            let words: Vec<_> = words
-                .into_iter()
-                .map(|(word, forms)| {
-                    let class = forms
-                        .iter()
-                        .map(|(form, tag)| {
-                            let id = edit_ids.len() as u32;
-                            (*edit_ids.entry(edit(&word, form)).or_insert(id), *tag)
-                        })
-                        .collect();
-                    let id = *class_ids.entry(class).or_insert(counts.len() as u32);
-                    if id as usize == counts.len() {
-                        counts.push(0);
-                    }
-                    counts[id as usize] += 1;
-                    (word, id)
-                })
-                .collect();
+            let mut words: Vec<(&str, u32)> = Vec::new();
+            let mut rest = entries;
+            while let Some((word, _, _)) = rest.first() {
+                let end = rest.iter().position(|(other, _, _)| other != word).unwrap_or(rest.len());
+                let class: Vec<_> = rest[..end]
+                    .iter()
+                    .map(|(_, form, tag)| {
+                        let next_id = edit_ids.len() as u32;
+                        (*edit_ids.entry(edit(word, form)).or_insert(next_id), *tag)
+                    })
+                    .collect();
+                rest = &rest[end..];
+                let id = *class_ids.entry(class).or_insert(counts.len() as u32);
+                if id as usize == counts.len() {
+                    counts.push(0);
+                }
+                counts[id as usize] += 1;
+                words.push((word, id));
+            }
 
             // frequent classes get small numbers, which take less space
             let mut order: Vec<u32> = (0..counts.len() as u32).collect();
@@ -220,14 +237,22 @@ mod build {
                 classes[numbers[id as usize] as usize] = class;
             }
             let mut edits = vec![Default::default(); edit_ids.len()];
-            for (edit, id) in edit_ids {
-                edits[id as usize] = edit;
+            for ((cut, suffix), id) in edit_ids {
+                edits[id as usize] = (cut, suffix.to_string());
             }
-            let words = words
-                .into_iter()
-                .map(|(word, id)| (word, encode_number(numbers[id as usize])));
+
+            words.par_sort_unstable();
+            let mut builder = Builder::default();
+            let mut entry = Vec::new();
+            for (word, id) in words {
+                entry.clear();
+                entry.extend_from_slice(word.as_bytes());
+                entry.push(SEPARATOR);
+                entry.extend(encode_number(numbers[id as usize]));
+                builder.insert(&entry);
+            }
             Inflections {
-                words: Dictionary::new(words),
+                words: Dictionary(builder.finish()),
                 classes,
                 edits,
             }
@@ -255,14 +280,14 @@ mod build {
                 ("", vec![("x", 1)]),
                 ("x", vec![("", 1)]),
             ];
+            let entries: Vec<_> = words
+                .iter()
+                .flat_map(|(word, forms)| forms.iter().map(move |(form, tag)| (*word, *form, *tag)))
+                .collect();
             let to_owned = |forms: &Vec<(&str, u16)>| -> Vec<(String, u16)> {
                 forms.iter().map(|(form, tag)| (form.to_string(), *tag)).collect()
             };
-            let inflections = Inflections::new(
-                words
-                    .iter()
-                    .map(|(word, forms)| (word.to_string(), to_owned(forms))),
-            );
+            let inflections = Inflections::new(&entries);
             for (word, forms) in &words {
                 assert_eq!(inflections.get(word).collect::<Vec<_>>(), to_owned(forms));
             }

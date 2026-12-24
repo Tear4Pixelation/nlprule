@@ -936,35 +936,71 @@ mod fr_regex_tests {
     }
 }
 
-/// Compiles a regex with a faster engine if it is so simple that both engines treat it the same way.
-pub fn fast_regex(regex: &str) -> Option<::regex::Regex> {
+/// A regex without lookaround, for an engine based on automatons, and whether it ignores the case. It matches the same
+/// texts as the original regex as a whole, or some more. `None` if it is too complex.
+pub fn wider_regex(regex: &str) -> Option<(String, bool)> {
     let (regex, ignores_case) = match regex.strip_suffix("(?i)") {
         Some(regex) => (regex, true),
         None => (regex, false),
     };
-    let has_special_syntax = regex.contains('\\')
-        // options, lookaround and possessive or lazy quantifiers
-        || regex.replace("(?:", "(").contains("(?")
-        || ["*+", "++", "?+", "}+", "*?", "+?", "??", "}?"].iter().any(|part| regex.contains(part));
+    let mut result = String::new();
+    let mut chars = regex.chars().peekable();
     let mut in_class = false;
-    let mut previous = ' ';
-    for char in regex.chars() {
+    let mut after_quantifier = false;
+    // number of open groups inside of a lookaround, which is not in the result
+    let mut skipped_groups = 0;
+    while let Some(char) = chars.next() {
+        let mut part = char.to_string();
+        let mut is_quantifier = false;
         match char {
+            '\\' => match chars.next()? {
+                // word boundaries
+                'b' | 'B' if !in_class => part.clear(),
+                escaped if escaped.is_ascii_punctuation() || "dDwWsS".contains(escaped) => part.push(escaped),
+                // the name of the property is in braces
+                escaped @ ('p' | 'P') if chars.peek() == Some(&'{') => {
+                    part.push(escaped);
+                    while !part.ends_with('}') {
+                        part.push(chars.next()?);
+                    }
+                }
+                _ => return None,
+            },
+            // nested classes, and operators of classes
             '[' if in_class => return None,
+            '&' | '~' | '-' if in_class && chars.peek() == Some(&char) => return None,
             '[' => in_class = true,
             ']' => in_class = false,
-            '&' | '~' | '-' if in_class && previous == char => return None,
+            _ if in_class => {}
+            '(' => {
+                let rest: String = chars.clone().take(3).collect();
+                if skipped_groups > 0 || ["?=", "?!", "?<=", "?<!"].iter().any(|start| rest.starts_with(start)) {
+                    skipped_groups += 1;
+                } else if rest.starts_with("?>") {
+                    chars.next();
+                    chars.next();
+                    part.push_str("?:");
+                }
+            }
+            ')' if skipped_groups > 0 => {
+                skipped_groups -= 1;
+                continue;
+            }
+            // lazy and possessive quantifiers
+            '?' | '+' if after_quantifier => {
+                after_quantifier = false;
+                continue;
+            }
+            '?' if result.ends_with('(') => {}
+            '*' | '+' | '?' | '}' => is_quantifier = true,
             _ => {}
         }
-        previous = char;
+        after_quantifier = is_quantifier;
+        if skipped_groups == 0 {
+            result.push_str(&part);
+        }
     }
-    if has_special_syntax {
-        return None;
-    }
-    ::regex::RegexBuilder::new(regex)
-        .case_insensitive(ignores_case)
-        .build()
-        .ok()
+    Some((result, ignores_case))
 }
 
 #[cfg(test)]

@@ -46,12 +46,16 @@ pub struct Rules {
     /// behavior when unset).
     #[serde(skip)]
     pub(crate) builtin_lang: Option<String>,
+    /// Codes of the variants of the language (e.g. `pt-PT` and `pt-BR`) with their own rules, the default one first.
+    pub(crate) variants: Vec<String>,
     /// Shared morphological synthesizer used by rules to inflect lemmas in suggestions.
     pub(crate) synth: Option<std::sync::Arc<crate::rule::synthesizer::Synthesizer>>,
     /// Rule-level `<regexp>` rules (regex-on-sentence-text), applied per
     /// sentence like the pattern rules.
     #[serde(default)]
     pub(crate) regex_rules: Vec<crate::rule::regex_rule::RegexRuleDef>,
+    /// Rules which replace words from lists
+    pub(crate) replace_rules: Vec<crate::rule::replace::ReplaceRule>,
     /// Exceptions of the rules which are implemented in code
     pub(crate) exceptions: crate::rule::Exceptions,
     pub(crate) word_lists: crate::rule::WordLists,
@@ -192,8 +196,42 @@ impl Rules {
     /// serialized with the binary.
     pub fn with_lang<P: AsRef<Path>>(p: P, lang: &str) -> Result<Self, Error> {
         let mut rules = Self::new(p)?;
-        rules.builtin_lang = Some(lang.to_string());
+        rules.set_language(lang);
         Ok(rules)
+    }
+
+    /// Codes of the variants of the language (e.g. `pt-PT` and `pt-BR`), the default one first. Empty if there are no
+    /// differences between them.
+    pub fn variants(&self) -> &[String] {
+        &self.variants
+    }
+
+    /// Sets the code of the language, which can contain a variant (e.g. `pt-BR`). The rules and words of the other
+    /// variants are removed, so this can only be done once.
+    pub fn set_language(&mut self, code: &str) {
+        self.builtin_lang = Some(match code.split_once('-') {
+            Some((language, _)) if !self.variants.is_empty() => language.to_string(),
+            _ => code.to_string(),
+        });
+        let variant = self.variants.iter().position(|variant| variant == code).unwrap_or(0);
+        let is_used = |rule_variant: Option<u8>| rule_variant.map_or(true, |other| other as usize == variant);
+        self.rules.retain(|rule| is_used(rule.variant));
+        self.regex_rules.retain(|rule| is_used(rule.variant));
+        if let Some(spelling) = &mut self.filter_data.spelling {
+            spelling.set_variant(variant);
+        }
+        let variant_code = self.variants.get(variant);
+        self.replace_rules.retain(|rule| rule.settings.variant.is_none() || rule.settings.variant.as_ref() == variant_code);
+        self.index = Default::default();
+        if !self.variants.is_empty() {
+            self.variants.swap(0, variant);
+            self.variants.truncate(1);
+        }
+    }
+
+    /// The code of the variant which is used.
+    pub(crate) fn variant(&self) -> Option<&str> {
+        self.variants.first().map(String::as_str)
     }
 
     /// Creates a new rules set from a reader.
@@ -320,11 +358,13 @@ impl Rules {
         // wins in clean_overlapping, so the casing rule replaces the speller
         // only when it is longer, and a pattern rule replaces both - as on
         // the LT server
-        let mut out = crate::builtins::morfologik_spelling(
+        let spelling = self.filter_data.spelling.as_ref();
+        let mut out = spelling.map_or(Vec::new(), |spelling| spelling.apply(sentence, self.synth.as_deref()));
+        out.extend(crate::builtins::morfologik_spelling(
             sentence,
             self.builtin_lang.as_deref(),
             self.filter_data.speller.as_ref(),
-        );
+        ));
         out.extend(crate::builtins::uppercase_sentence_start(
             sentence,
             self.builtin_lang.as_deref(),
@@ -355,10 +395,6 @@ impl Rules {
             self.builtin_lang.as_deref(),
         ));
         out.extend(crate::builtins::arabic_punct_whitespace(
-            sentence,
-            self.builtin_lang.as_deref(),
-        ));
-        out.extend(crate::builtins::es_question_mark(
             sentence,
             self.builtin_lang.as_deref(),
         ));
@@ -442,6 +478,9 @@ impl Rules {
                     break;
                 }
             }
+        }
+        for rule in &self.replace_rules {
+            out.extend(rule.apply(sentence, self.synth.as_deref()));
         }
         out.extend(crate::builtins::word_repeat(
             sentence,
@@ -785,7 +824,9 @@ where
             synth: None,
             filter_data: Default::default(),
             builtin_lang: None,
+            variants: Vec::new(),
             regex_rules: Vec::new(),
+            replace_rules: Vec::new(),
             exceptions: Default::default(),
             word_lists: Default::default(),
             index: Default::default(),

@@ -1,0 +1,290 @@
+#!/usr/bin/env python3
+"""Creates the data of the spell checker in `rule/spelling` from the data of LanguageTool.
+
+Writes `filters/spelling.txt` (word, tab and for each variant of the language two hexadecimal digits, see `Spelling`)
+and `filters/spelling.json` (all other data) to the build directory of each language.
+
+Usage: spelling.py <LanguageTool directory> <directory of the build directories> <language>..."""
+import heapq
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from collections import defaultdict
+from pathlib import Path
+from zipfile import ZipFile
+
+# flags of a word
+PLAIN = 0x40
+IGNORED = 0x80
+
+GLOBAL_WORDS = "spelling_global.txt"
+# Hunspell dictionaries know no such options, but accept the same casings as Morfologik
+HUNSPELL_OPTIONS = {"ignore-all-uppercase": "false", "ignore-camel-case": "false", "ignore-numbers": "false"}
+
+# phrases in multiwords.txt which are not used by the speller, `spellerExceptions` of `Catalan`
+CATALAN_EXCEPTIONS = {
+    "San Juan", "Copa América", "Colección Jumex", "Banco Santander", "San Marcos", "Santa Ana", "San Joaquín",
+    "Naguib Mahfouz", "Rosalía", "Aristide Maillol", "Alexia Putellas", "Mónica Randall", "Vicente Blasco Ibáñez",
+    "Copa Sudamericana", "Série A", "Banco Sabadell",
+}  # fmt: skip
+
+
+def default_files(code):
+    """The files of `SpellingCheckRule`: words, words which are only accepted, wrong words"""
+    return {
+        "words": [f"{code}/hunspell/spelling.txt", f"{code}/hunspell/spelling_custom.txt", GLOBAL_WORDS],
+        "ignored": [f"{code}/hunspell/ignore.txt"],
+        "prohibited": [f"{code}/hunspell/prohibit.txt", f"{code}/hunspell/prohibit_custom.txt"],
+    }
+
+
+# `dictionaries` has one entry for each variant with the ID of the rule. With `has_phrases`, the words of
+# lines with several words are correct next to each other (`tokenizeNewWords`), and `tags` are those of the lines in multiwords.txt which are used.
+LANGUAGES = {
+    "es": {
+        "dictionaries": [("MORFOLOGIK_RULE_ES", "es/es-ES")],
+        **default_files("es"),
+        "tags": ("N", "_Latin_", "LOC_ADV"),
+        "accepts_tagged": True,
+        "has_phrases": False,
+    },
+    "ca": {
+        "dictionaries": [("MORFOLOGIK_RULE_CA_ES", "ca/ca-ES_spelling")],
+        **default_files("ca"),
+        "words": [
+            "ca/spelling.txt",
+            "ca/hunspell/spelling_custom.txt",
+            GLOBAL_WORDS,
+            "ca/multiwords.txt",
+            "ca/spelling-special.txt",
+        ],
+        "tags": ("N", "_Latin_"),
+        "accepts_tagged": True,
+        "has_phrases": False,
+    },
+    "pt": {
+        "dictionaries": [
+            ("MORFOLOGIK_RULE_PT_PT", "pt/spelling/pt-PT-90"),
+            ("MORFOLOGIK_RULE_PT_BR", "pt/spelling/pt-BR"),
+        ],
+        "words": [GLOBAL_WORDS, "pt/spelling.txt", "pt/multiwords.txt"],
+        "ignored": ["pt/ignore.txt"],
+        "prohibited": ["pt/prohibit.txt", "pt/hunspell/prohibit_custom.txt"],
+        "tags": ("N", "_Latin_"),
+    },
+    "it": {"dictionaries": [("MORFOLOGIK_RULE_IT_IT", "it/hunspell/it_IT")], **default_files("it")},
+    "ro": {"dictionaries": [("MORFOLOGIK_RULE_RO_RO", "ro/hunspell/ro_RO")], **default_files("ro")},
+    "ast": {"dictionaries": [("MORFOLOGIK_RULE_AST", "ast/hunspell/ast_ES")], **default_files("ast")},
+    "gl": {"dictionaries": [("HUNSPELL_RULE", "gl/hunspell/gl_ES")], **default_files("gl")},
+}
+LANGUAGES["es"]["words"].append("es/multiwords.txt")
+
+
+class Resources:
+    """The files in org/languagetool/resource, some of them are in archives."""
+
+    def __init__(self, lt_dir):
+        self.directory = lt_dir / "org" / "languagetool" / "resource"
+        self.archives = {}
+        for path in sorted((lt_dir / "libs").glob("*.jar")):
+            archive = ZipFile(path)
+            for name in archive.namelist():
+                self.archives.setdefault(name, archive)
+
+    def read(self, name):
+        if (self.directory / name).exists():
+            return (self.directory / name).read_bytes()
+        entry = f"org/languagetool/resource/{name}"
+        return self.archives[entry].read(entry) if entry in self.archives else None
+
+    def lines(self, name):
+        for line in (self.read(name) or b"").decode("utf-8").splitlines():
+            line = line.split("#")[0].strip()
+            if line:
+                yield line
+
+
+def read_info(content):
+    """The options of a dictionary, with the defaults of `DictionaryAttribute`"""
+    info = {}
+    for line in content.decode("utf-8").splitlines():
+        if not line.startswith("#") and "=" in line:
+            key, value = line.split("=", 1)
+            value = re.sub(r"\\u([0-9A-Fa-f]{4})", lambda match: chr(int(match[1], 16)), value)
+            info[key.replace("fsa.dict.speller.", "").strip()] = value.strip()
+    return make_options(info)
+
+
+def make_options(info):
+    is_set = lambda name, default: info.get(name, default) == "true"
+    return {
+        "ignores_all_uppercase": is_set("ignore-all-uppercase", "true"),
+        "ignores_camel_case": is_set("ignore-camel-case", "true"),
+        "ignores_numbers": is_set("ignore-numbers", "true"),
+        "ignores_diacritics": is_set("ignore-diacritics", "false"),
+        "equivalent_chars": info.get("equivalent-chars", ""),
+        "replacement_pairs": info.get("replacement-pairs", ""),
+    }
+
+
+def morfologik_words(lt_dir, resources, name, work_dir):
+    """The words in the order of their bytes, and their frequencies"""
+    paths = [work_dir / name.replace("/", "_") for _ in range(3)]
+    paths = [path.with_suffix(suffix) for path, suffix in zip(paths, (".dict", ".info", ".txt"))]
+    for path in paths[:2]:
+        path.write_bytes(resources.read(name + path.suffix))
+    program = Path(__file__).parent / "SpellingWords.java"
+    subprocess.run(["java", "-cp", f"{lt_dir}/languagetool.jar:{lt_dir}/libs/*", program, *paths], check=True)
+    # there can be too many words for a sorted list; the tab is before all characters of words
+    subprocess.run(["sort", "-u", "-o", paths[2], paths[2]], check=True, env={**os.environ, "LC_ALL": "C"})
+    with paths[2].open("rb") as file:
+        for line in file:
+            word, _, frequency = line.rstrip(b"\n").rpartition(b"\t")
+            if b"\t" not in word:
+                yield word, int(frequency) + 1
+
+
+def hunspell_words(resources, name, readings):
+    """The words of a Hunspell dictionary with all affixes (only numeric flags), and the options for similar words.
+
+    There are too many verbs with pronouns, so these are the ones in the dictionary of the tagger."""
+    affixes = defaultdict(list)
+    crossed = set()
+    options = defaultdict(list)
+    needs_affix = None
+    for line in resources.read(name + ".aff").decode("utf-8").splitlines():
+        parts = line.split()
+        if len(parts) >= 5 and parts[0] in ("SFX", "PFX"):
+            kind, flag, strip, added, condition = parts[:5]
+            added, _, flags = added.partition("/")
+            strip, added = ("" if text == "0" else text for text in (strip, added))
+            pattern = f"(?:{condition})$" if kind == "SFX" else f"^(?:{condition})"
+            is_pronoun = "pronome persoal enclítico" in line
+            affixes[flag].append((kind, strip, added, re.compile(pattern), flags.split(",") if flags else [], is_pronoun))
+        elif len(parts) == 4 and parts[0] in ("SFX", "PFX"):
+            if parts[2] == "Y":
+                crossed.add(parts[1])
+        elif parts and parts[0] == "NEEDAFFIX":
+            needs_affix = parts[1]
+        elif len(parts) == 3 and parts[0] == "REP":
+            options["replacement-pairs"].append(f"{parts[1]} {parts[2]}")
+        elif len(parts) == 2 and parts[0] == "MAP" and not parts[1].isdigit():
+            options["equivalent-chars"] += [f"{one} {other}" for one in parts[1] for other in parts[1] if one != other]
+
+    def expand(word, flags, kinds):
+        for flag in flags:
+            for kind, strip, added, condition, more_flags, is_pronoun in affixes.get(flag, []):
+                if is_pronoun or kind not in kinds or not condition.search(word):
+                    continue
+                if kind == "SFX" and word.endswith(strip):
+                    form = word[: len(word) - len(strip)] + added
+                elif kind == "PFX" and word.startswith(strip):
+                    form = added + word[len(strip) :]
+                else:
+                    continue
+                if needs_affix not in more_flags:
+                    yield form
+                # one more suffix, and a prefix together with suffixes
+                if more_flags and len(kinds) == 2:
+                    yield from expand(form, more_flags, [kind])
+                if kind == "SFX" and flag in crossed:
+                    yield from expand(form, [other for other in flags if other in crossed], ["PFX"])
+
+    words = set()
+    with readings.open(encoding="utf-8") as file:
+        words.update(line.split("\t")[0] for line in file if ":PP" in line)
+    for line in resources.read(name + ".dic").decode("utf-8").splitlines()[1:]:
+        entry = line.split("\t")[0].split(" po:")[0].split(" is:")[0].strip()
+        if not entry or entry.startswith("#"):
+            continue
+        word, _, flags = entry.partition("/")
+        flags = flags.split()[0].split(",") if flags.strip() else []
+        if needs_affix not in flags:
+            words.add(word)
+        words.update(expand(word, flags, ["SFX", "PFX"]))
+    options = {key: ",".join(pairs) for key, pairs in options.items()}
+    return ((word.encode("utf-8"), 1) for word in sorted(words)), make_options({**HUNSPELL_OPTIONS, **options})
+
+
+def make_spelling(lt_dir, resources, build_dir, code):
+    settings = LANGUAGES[code]
+    plain, ignored = set(), set()
+    for name in settings["words"]:
+        for line in resources.lines(name):
+            form, *tag = [part.strip() for part in re.split("[\t;]", line)]
+            if code in ("es", "ca", "pt") and tag:
+                if tag[0].startswith(settings["tags"]) and not (code == "ca" and form in CATALAN_EXCEPTIONS):
+                    plain.add(form)
+            elif not (code == "ca" and form in CATALAN_EXCEPTIONS):
+                plain.add(line)
+            if not tag:
+                ignored.add(line)
+    ignored.update(line for name in settings["ignored"] for line in resources.lines(name))
+
+    flags = defaultdict(int)
+    for words, flag in ((plain, PLAIN), (ignored, IGNORED)):
+        for word in words:
+            flags[word.encode("utf-8")] |= flag
+
+    filters = build_dir / "filters"
+    filters.mkdir(exist_ok=True)
+    variants = []
+    count = 0
+    with tempfile.TemporaryDirectory(dir=build_dir) as work_dir, (filters / "spelling.txt").open("wb") as output:
+        streams = [((word, None, flag) for word, flag in sorted(flags.items()))]
+        for variant, (rule_id, name) in enumerate(settings["dictionaries"]):
+            if resources.read(name + ".dict"):
+                options = read_info(resources.read(name + ".info"))
+                words = morfologik_words(lt_dir, resources, name, Path(work_dir))
+            else:
+                words, options = hunspell_words(resources, name, build_dir / "tags" / "output.dump")
+            variants.append({"id": rule_id, "options": options})
+            streams.append(with_variant(words, variant))
+
+        previous, values = None, None
+        merged = heapq.merge(*streams, key=lambda entry: entry[0])
+        for word, variant, value in merged:
+            if word != previous:
+                if previous is not None:
+                    output.write(previous + b"\t" + bytes(values).hex().encode() + b"\n")
+                previous, values = word, [0] * len(variants)
+                count += 1
+            for i in range(len(values)):
+                if variant is None or variant == i:
+                    values[i] |= value
+        output.write(previous + b"\t" + bytes(values).hex().encode() + b"\n")
+
+    data = {
+        "language": code,
+        "variants": variants,
+        "accepts_tagged": settings.get("accepts_tagged", False),
+        "accepts_phrases": settings.get("has_phrases", True),
+        "prohibited": sorted({line for name in settings["prohibited"] for line in resources.lines(name)}),
+    }
+    if code == "pt":
+        pairs = [line.split("=") for line in resources.lines("pt/dialect_alternations.txt")]
+        dialects = [{old.lower(): new for old, new in pairs}, {new.lower(): old for old, new in pairs}]
+        data["not_suggested"] = sorted(set(resources.lines("pt/do_not_suggest.txt")))
+        data["abbreviations"] = sorted(set(resources.lines("pt/abbreviations.txt")))
+        data["dialects"] = [sorted(dialect.items()) for dialect in dialects]
+    (filters / "spelling.json").write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    return f"{code}: {count} words, {len(data['prohibited'])} prohibited"
+
+
+def with_variant(words, variant):
+    for word, value in words:
+        yield word, variant, value
+
+
+def main():
+    lt_dir, build_dirs = Path(sys.argv[1]), Path(sys.argv[2])
+    resources = Resources(lt_dir)
+    for code in sys.argv[3:]:
+        print(make_spelling(lt_dir, resources, build_dirs / code, code), flush=True)
+
+
+if __name__ == "__main__":
+    main()

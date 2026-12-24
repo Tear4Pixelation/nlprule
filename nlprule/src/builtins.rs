@@ -105,7 +105,7 @@ fn is_dutch_initial(token: &str) -> bool {
     matches!(token, "k" | "m" | "n" | "r" | "s" | "t")
 }
 
-fn is_url(token: &str) -> bool {
+pub(crate) fn is_url(token: &str) -> bool {
     for protocol in ["http", "https", "ftp"] {
         if token.starts_with(&format!("{protocol}://")) {
             return true;
@@ -114,7 +114,7 @@ fn is_url(token: &str) -> bool {
     token.starts_with("www.") || NO_PROTOCOL_URL.is_match(token)
 }
 
-fn is_email(token: &str) -> bool {
+pub(crate) fn is_email(token: &str) -> bool {
     E_MAIL.is_match(token)
 }
 
@@ -134,7 +134,7 @@ fn is_ukrainian_list_letter(token: &str) -> bool {
 
 /// Port of `StringTools.uppercaseFirstChar` (the one-argument version; LT's
 /// rule does not use the Dutch IJ variant).
-fn uppercase_first_char(s: &str) -> String {
+pub(crate) fn uppercase_first_char(s: &str) -> String {
     if s.is_empty() {
         return s.to_string();
     }
@@ -169,7 +169,7 @@ fn is_immunized(token: &crate::types::Token) -> bool {
     token.chunks().iter().any(|c| c == "_immunized")
 }
 
-fn is_spelling_ignored_token(token: &crate::types::Token) -> bool {
+pub(crate) fn is_spelling_ignored_token(token: &crate::types::Token) -> bool {
     token
         .chunks()
         .iter()
@@ -489,9 +489,6 @@ pub(crate) fn text_family_ids(lang: Option<&str>) -> Vec<&'static str> {
     }
     if lang == "br" {
         out.push("BR_TOPO");
-    }
-    if lang == "es" {
-        out.push("ES_QUESTION_MARK");
     }
     out
 }
@@ -897,44 +894,6 @@ pub(crate) fn morfologik_spelling(
 /// LT `DoublePunctuationRule`: two consecutive equal punctuation marks
 /// ("..", ",,"). "..." (ellipsis) and numeric contexts are allowed; fr also
 /// allows "..," "?.." "!..".
-/// LT `SpanishQuestionMarkDeletionRule`-family behavior (id
-/// `ES_QUESTION_MARK`): a question/exclamation sentence must open with
-/// ¿/¡. Flags the first word with a `¿`/`¡`-prefixed suggestion.
-pub(crate) fn es_question_mark(sentence: &Sentence, lang: Option<&str>) -> Vec<Suggestion> {
-    if lang != Some("es") {
-        return Vec::new();
-    }
-    let tokens: Vec<_> = sentence.iter().collect();
-    if tokens.is_empty() {
-        return Vec::new();
-    }
-    let last = tokens[tokens.len() - 1].word().as_str();
-    let opener = if last.ends_with('?') {
-        '\u{bf}' // ¿
-    } else if last.ends_with('!') {
-        '\u{a1}' // ¡
-    } else {
-        return Vec::new();
-    };
-    let first = tokens[0].word().as_str();
-    if first.starts_with('\u{bf}') || first.starts_with('\u{a1}') {
-        return Vec::new();
-    }
-    // numbers and non-words at sentence start: LT's rule needs a word
-    if !first.chars().next().map_or(false, |c| c.is_alphabetic()) {
-        return Vec::new();
-    }
-    let start = tokens[0].span().start();
-    let end = tokens[0].span().end();
-    let replacement = format!("{}{}", opener, first);
-    vec![Suggestion::new(
-        "ES_QUESTION_MARK".to_string(),
-        "Falta el signo de apertura.".to_string(),
-        Span::new(start.byte..end.byte, start.char..end.char),
-        vec![replacement],
-    )]
-}
-
 /// LT `RussianVerbConjugationRule` (id `RU_VERB_CONJUGATION`):
 /// pronoun + present-tense verb with mismatched person ("Он работаю").
 /// Span covers pronoun+verb like LT's. Bounded: verb endings map to a

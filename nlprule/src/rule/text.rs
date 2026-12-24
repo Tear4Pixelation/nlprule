@@ -15,7 +15,16 @@ struct Config {
     /// `GenericUnpairedBracketsRule`: its ID and the pairs
     brackets: Option<(&'static str, &'static [(&'static str, &'static str)])>,
     french_whitespace: bool,
+    /// `SentenceWhitespaceRule`
+    sentence_whitespace: bool,
+    /// `WhitespaceBeforePunctuationRule`
+    whitespace_before_punctuation: bool,
+    /// `QuestionMarkRule` of Spanish
+    inverted_marks: bool,
 }
+
+const IBERIAN_BRACKETS: &[(&str, &str)] =
+    &[("[", "]"), ("(", ")"), ("{", "}"), ("“", "”"), ("«", "»"), ("\"", "\""), ("'", "'"), ("‘", "’")];
 
 impl Config {
     fn of(language: &str) -> Option<Self> {
@@ -25,6 +34,9 @@ impl Config {
             word_repeat: false,
             brackets: None,
             french_whitespace: false,
+            sentence_whitespace: true,
+            whitespace_before_punctuation: false,
+            inverted_marks: false,
         };
         Some(match language {
             "fr" => Config {
@@ -59,6 +71,63 @@ impl Config {
                 )),
                 ..config
             },
+            "pt" => Config {
+                word_repeat: true,
+                brackets: Some((
+                    "UNPAIRED_BRACKETS",
+                    &[("[", "]"), ("(", ")"), ("{", "}"), ("\"", "\""), ("“", "”")],
+                )),
+                ..config
+            },
+            "es" => Config {
+                word_repeat: true,
+                brackets: Some(("ES_UNPAIRED_BRACKETS", IBERIAN_BRACKETS)),
+                sentence_whitespace: false,
+                inverted_marks: true,
+                ..config
+            },
+            "ca" => Config {
+                word_repeat: true,
+                brackets: Some(("UNPAIRED_BRACKETS", IBERIAN_BRACKETS)),
+                ..config
+            },
+            "gl" => Config {
+                brackets: Some((
+                    "UNPAIRED_BRACKETS",
+                    &[
+                        ("[", "]"), ("(", ")"), ("{", "}"), ("“", "”"), ("«", "»"), ("»", "«"), ("‘", "’"),
+                        ("\"", "\""), ("'", "'"),
+                    ],
+                )),
+                ..config
+            },
+            "it" => Config {
+                word_repeat: true,
+                brackets: Some((
+                    "UNPAIRED_BRACKETS",
+                    &[("[", "]"), ("(", ")"), ("{", "}"), ("»", "«"), ("«", "»")],
+                )),
+                sentence_whitespace: false,
+                whitespace_before_punctuation: true,
+                ..config
+            },
+            "ro" => Config {
+                word_repeat: true,
+                brackets: Some((
+                    "UNPAIRED_BRACKETS",
+                    &[("[", "]"), ("(", ")"), ("{", "}"), ("„", "”"), ("«", "»"), ("»", "«")],
+                )),
+                sentence_whitespace: false,
+                ..config
+            },
+            "ast" => Config {
+                brackets: Some((
+                    "UNPAIRED_BRACKETS",
+                    &[("[", "]"), ("(", ")"), ("{", "}"), ("\"", "\""), ("'", "'")],
+                )),
+                sentence_whitespace: false,
+                ..config
+            },
             _ => return None,
         })
     }
@@ -77,11 +146,13 @@ pub(crate) fn ids(language: Option<&str>) -> Vec<&'static str> {
     };
     let rules = [
         (true, "WHITESPACE_RULE"),
-        (true, "SENTENCE_WHITESPACE"),
+        (config.sentence_whitespace, "SENTENCE_WHITESPACE"),
         (config.comma_whitespace.is_some(), "COMMA_PARENTHESIS_WHITESPACE"),
         (config.double_punctuation, "DOUBLE_PUNCTUATION"),
-        (config.word_repeat, "WORD_REPEAT_RULE"),
+        (config.word_repeat, crate::builtins::repeat_rule_id(language)),
         (config.french_whitespace, "FRENCH_WHITESPACE"),
+        (config.whitespace_before_punctuation, "WHITESPACE_PUNCTUATION"),
+        (config.inverted_marks, "ES_QUESTION_MARK"),
     ];
     let mut ids: Vec<_> = rules.iter().filter(|(is_used, _)| *is_used).map(|(_, id)| *id).collect();
     ids.extend(config.brackets.map(|(id, _)| id));
@@ -129,6 +200,10 @@ fn parts<'t>(sentence: &'t Sentence<'t>) -> Vec<Part<'t>> {
                 token: Some(token),
             });
             position = end;
+            // the span of a word can end inside a variation selector
+            while !text.is_char_boundary(position.byte - offset) {
+                position.byte += 1;
+            }
             continue;
         }
         let char = text[index..].chars().next().unwrap();
@@ -176,10 +251,16 @@ pub(crate) fn apply(sentence: &Sentence, language: Option<&str>) -> Vec<Suggesti
         double_punctuation(&words, &mut matches);
     }
     if config.word_repeat {
-        word_repeat(&words, &mut matches);
+        word_repeat(&words, language.unwrap_or(""), &mut matches);
     }
     if config.french_whitespace {
         french_whitespace(&parts, &mut matches);
+    }
+    if config.whitespace_before_punctuation {
+        whitespace_before_punctuation(&parts, &mut matches);
+    }
+    if config.inverted_marks {
+        inverted_marks(&words, &mut matches);
     }
     multiple_whitespace(&parts, &mut matches);
     matches
@@ -190,11 +271,19 @@ pub(crate) fn apply_to_text(sentences: &[Sentence], language: Option<&str>) -> V
     let mut matches = Vec::new();
     if let Some(config) = language.and_then(Config::of) {
         if let Some((id, symbols)) = config.brackets {
-            unpaired_brackets(sentences, id, symbols, &mut matches);
+            unpaired_brackets(sentences, language.unwrap_or(""), id, symbols, &mut matches);
         }
-        sentence_whitespace(sentences, &mut matches);
+        if config.sentence_whitespace {
+            sentence_whitespace(sentences, &mut matches);
+        }
     }
     matches
+}
+
+fn has_tag(token: Option<&Token>, is_wanted: impl Fn(&str) -> bool) -> bool {
+    token.map_or(false, |token| {
+        token.word().tags().iter().any(|reading| is_wanted(reading.pos().as_str()))
+    })
 }
 
 fn has_digit(text: &str) -> bool {
@@ -316,7 +405,7 @@ fn double_punctuation(words: &[&Part], matches: &mut Vec<Suggestion>) {
 }
 
 /// `WordRepeatRule`
-fn word_repeat(words: &[&Part], matches: &mut Vec<Suggestion>) {
+fn word_repeat(words: &[&Part], language: &str, matches: &mut Vec<Suggestion>) {
     const NAMES: [&str; 9] = ["Phi", "Li", "Xiao", "Duran", "Wagga", "Abdullah", "Nwe", "Pago", "Cao"];
     let is_word = |text: &str| {
         let is_emoji = text.chars().any(|char| char.len_utf16() > 1) && !text.chars().all(char::is_alphanumeric);
@@ -324,23 +413,132 @@ fn word_repeat(words: &[&Part], matches: &mut Vec<Suggestion>) {
         !is_emoji && !is_symbol && !text.chars().all(char::is_numeric)
     };
 
-    for pair in words.windows(2) {
-        let (previous, word) = (pair[0], pair[1]);
+    for i in 1..words.len() {
+        let (previous, word) = (words[i - 1], words[i]);
         let is_name = previous.text == word.text && NAMES.contains(&word.text);
         if !previous.is_immunized()
             && !word.is_immunized()
             && is_word(word.text)
             && previous.text.to_lowercase() == word.text.to_lowercase()
             && !is_name
+            && !is_wanted_repetition(words, i, language)
         {
             matches.push(suggestion(
-                "WORD_REPEAT_RULE",
+                crate::builtins::repeat_rule_id(Some(language)),
                 "Possible typo: you repeated a word",
                 previous.start,
                 word.end,
                 vec![previous.text.to_string()],
             ));
         }
+    }
+}
+
+/// The exceptions of the subclasses of `WordRepeatRule`, for a word which is the same as the previous one
+fn is_wanted_repetition(words: &[&Part], i: usize, language: &str) -> bool {
+    let (previous, word) = (words[i - 1], words[i]);
+    let lowercase = word.text.to_lowercase();
+    match language {
+        "es" | "ca" => {
+            [previous, word].iter().any(|part| has_tag(part.token, |tag| tag == "_allow_repeat"))
+                || (language == "ca" && has_tag(word.token, |tag| tag == "LOC_ADV"))
+        }
+        "it" => previous.text == word.text && matches!(word.text, "così" | "passo" | "piano" | "via"),
+        "pt" => {
+            let is_after_hyphen = i >= 2 && words[i - 2].text == "-" && previous.start == words[i - 2].end;
+            let is_pronoun =
+                matches!(word.text, "mas" | "a" | "o" | "as" | "os" | "na" | "no" | "nas" | "nos" | "se");
+            // names of species like "Vulpes vulpes"; LanguageTool has a list of them
+            let is_species = previous.text != previous.text.to_lowercase()
+                && word.text == lowercase
+                && i >= 2
+                && !matches!(words[i - 2].text, "." | "!" | "?" | "…")
+                && has_tag(word.token, str::is_empty);
+            (previous.text == word.text && matches!(word.text, "blá" | "se" | "sapiens" | "tuk"))
+                || matches!(lowercase.as_str(), "já" | "logo" | "fácil")
+                || (is_after_hyphen && is_pronoun)
+                || is_species
+        }
+        _ => false,
+    }
+}
+
+/// `WhitespaceBeforePunctuationRule`
+fn whitespace_before_punctuation(parts: &[Part], matches: &mut Vec<Suggestion>) {
+    let starts_with_digit = |index: usize| {
+        parts.get(index).map_or(false, |part| part.text.starts_with(|char: char| char.is_numeric()))
+    };
+    for i in 1..parts.len() {
+        if !parts[i - 1].is_whitespace {
+            continue;
+        }
+        let message = match parts[i].text {
+            ":" if !(parts.get(i + 1).map_or(false, |next| next.is_whitespace) && starts_with_digit(i + 2)) => {
+                "Don't put a space before the colon."
+            }
+            ";" => "Don't put a space before the semicolon.",
+            "%" if i > 1 && starts_with_digit(i - 2) => "Don't put a space before the percent sign.",
+            _ => continue,
+        };
+        matches.push(suggestion(
+            "WHITESPACE_PUNCTUATION",
+            message,
+            parts[i - 1].start,
+            parts[i].end,
+            vec![parts[i].text.to_string()],
+        ));
+    }
+}
+
+/// `QuestionMarkRule` of Spanish: questions and exclamations start with "¿" and "¡"
+fn inverted_marks(words: &[&Part], matches: &mut Vec<Suggestion>) {
+    static PUNCTUATION: Lazy<Regex> = Lazy::new(|| Regex::new(r"\A[\p{P}']\z".into()));
+    let is_punctuation = |word: &Part| PUNCTUATION.is_match(word.text);
+    // marks inside a word, as in addresses, don't count
+    let last_mark = |mark: &str| {
+        (1..words.len()).rev().find(|i| {
+            let is_glued = words.get(i + 1).map_or(false, |next| next.start == words[*i].end && !is_punctuation(next));
+            words[*i].text == mark && !is_glued
+        })
+    };
+    let (mark, inverted) = match (last_mark("?"), last_mark("!")) {
+        (Some(question), None) => (question, "¿"),
+        (None, Some(exclamation)) => (exclamation, "¡"),
+        _ => return,
+    };
+    if words[..mark].iter().any(|word| word.text == inverted) {
+        return;
+    }
+
+    let has = |index: usize, tag: &str| has_tag(words[index].token, |reading| reading == tag);
+    let is_question_word =
+        |index: usize| has_tag(words[index].token, |tag| tag.starts_with("PT") || tag.starts_with("DT"));
+    let mut first = None;
+    for (i, word) in words.iter().enumerate() {
+        if first.is_none() && !is_punctuation(word) {
+            first = Some(*word);
+        }
+        if i < 2 || words[i - 1].text != "," {
+            continue;
+        }
+        // "..., ¿de qué", "..., ¿y para cuál", "..., ¿no"
+        let starts_question = i + 2 < words.len()
+            && (is_question_word(i)
+                || ((has(i, "CC") || has(i, "SPS00")) && is_question_word(i + 1))
+                || (has(i, "CC") && has(i + 1, "SPS00") && is_question_word(i + 2))
+                || (has(i, "CC") && matches!(words[i + 1].text, "no" | "sí")));
+        if starts_question || matches!(word.text, "no" | "sí" | "eh") {
+            first = Some(*word);
+        }
+    }
+    if let Some(first) = first.filter(|first| !has_tag(first.token, |tag| tag == "_english_ignore_")) {
+        matches.push(suggestion(
+            "ES_QUESTION_MARK",
+            &format!("Símbolo desparejado: Parece que falta un '{}'", inverted),
+            first.start,
+            first.end,
+            vec![format!("{}{}", inverted, first.text)],
+        ));
     }
 }
 
@@ -402,11 +600,20 @@ struct Symbol<'t> {
 }
 
 /// `GenericUnpairedBracketsRule`
-fn unpaired_brackets(sentences: &[Sentence], id: &str, symbols: &[(&str, &str)], matches: &mut Vec<Suggestion>) {
+fn unpaired_brackets(
+    sentences: &[Sentence],
+    language: &str,
+    id: &str,
+    symbols: &[(&str, &str)],
+    matches: &mut Vec<Suggestion>,
+) {
     let mut stack: Vec<Symbol> = Vec::new();
     for (index, sentence) in sentences.iter().enumerate() {
         let tokens = sentence.tokens();
         for i in 0..tokens.len() {
+            if matches!(language, "es" | "ca") && is_no_symbol(tokens, i, language) {
+                continue;
+            }
             for (opening, closing) in symbols {
                 if push_symbol(tokens, i, opening, closing, symbols, index, &mut stack) {
                     break;
@@ -454,8 +661,14 @@ fn unpaired_brackets(sentences: &[Sentence], id: &str, symbols: &[(&str, &str)],
                 None
             }
         });
+        // the writer moves the added symbol
+        let replacements = match counterpart.filter(|_| matches!(language, "es" | "ca")) {
+            Some(counterpart) if symbol.is_opening => vec![format!("{}{}", symbol.text, counterpart), String::new()],
+            Some(counterpart) => vec![format!("{}{}", counterpart, symbol.text), String::new()],
+            None => Vec::new(),
+        };
         let message = format!("Unpaired symbol: '{}' seems to be missing", counterpart.unwrap_or(""));
-        matches.push(suggestion(id, &message, symbol.start, symbol.end, Vec::new()));
+        matches.push(suggestion(id, &message, symbol.start, symbol.end, replacements));
     }
 }
 
@@ -470,6 +683,38 @@ fn is_list_item(sentences: &[Sentence], symbol: &Symbol) -> bool {
         None => symbol.sentence == 0 || sentences[symbol.sentence - 1].text().ends_with('\n'),
     };
     symbol.text == ")" && is_letter && is_line_start
+}
+
+/// The exceptions of `SpanishUnpairedBracketsRule` and `CatalanUnpairedBracketsRule`
+fn is_no_symbol(tokens: &[Token], i: usize, language: &str) -> bool {
+    static NUMBER: Lazy<Regex> = Lazy::new(|| Regex::new(r"\A(\d[\d., ]+\d|\d{1,2})\z".into()));
+    let text = |index: usize| tokens[index].word().as_str();
+    let word = text(i);
+    if language == "ca" && has_tag(Some(&tokens[i]), |tag| tag.starts_with("NP") || tag.starts_with("allow_saxon_genitive")) {
+        return true;
+    }
+    if matches!(word, "’" | "'") {
+        let is_apostrophe =
+            |tag: &str| tag.starts_with('N') || tag.starts_with('A') || (language == "es" && tag == "_allow_apostrophe");
+        if has_tag(Some(&tokens[i]), is_apostrophe) {
+            return true;
+        }
+        if language == "es" && i + 1 < tokens.len() && text(i + 1).eq_ignore_ascii_case("s") {
+            return true;
+        }
+    }
+    let has_degrees = |distance: usize| i >= distance && text(i - distance).contains(|char| matches!(char, 'º' | '°'));
+    if matches!(word, "\"" | "'") && i > 0 && NUMBER.is_match(text(i - 1)) && !tokens[i].has_space_before() {
+        return has_degrees(2) || has_degrees(4);
+    }
+    if word == ")" && i > 0 {
+        let is_open = (0..i).rev().map(text).find(|word| matches!(*word, "(" | ")")) == Some("(");
+        let before = text(i - 1);
+        let is_item = before.bytes().all(|byte| byte.is_ascii_digit())
+            || (before.chars().count() == 1 && before.chars().all(|char| char.is_ascii_alphabetic()));
+        return !is_open && is_item;
+    }
+    word == "»" && i == 0
 }
 
 /// Whether the word was used as this symbol

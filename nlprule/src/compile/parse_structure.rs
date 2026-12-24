@@ -1,6 +1,6 @@
 use std::{ops::Range, sync::Arc};
 
-use super::{structure, Error};
+use super::{structure, word_list::WordList, Error};
 use crate::{tokenizer::tag::Tagger, types::*};
 use crate::utils::{
     self,
@@ -9,6 +9,7 @@ use crate::utils::{
     regex::Regex,
 };
 use lazy_static::lazy_static;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 pub use structure::{read_disambiguation_rules, read_rules};
@@ -27,88 +28,53 @@ fn max_matches() -> usize {
     20
 }
 
-/// The words matched by each regex, as indices of the word list. Only used to speed up further compilations.
-#[derive(Serialize, Deserialize, Debug)]
-pub(crate) struct RegexCache {
-    cache: DefaultHashMap<u64, Option<Vec<u32>>>,
-    // this is compared with the hash of the word list
-    word_hash: u64,
-}
-
-impl RegexCache {
-    pub fn new(word_hash: u64) -> Self {
-        RegexCache {
-            cache: DefaultHashMap::default(),
-            word_hash,
-        }
-    }
-
-    pub fn word_hash(&self) -> &u64 {
-        &self.word_hash
-    }
-
-    pub(crate) fn get(&self, key: &u64) -> Option<&Option<Vec<u32>>> {
-        self.cache.get(key)
-    }
-
-    pub(crate) fn insert(&mut self, key: u64, value: Option<Vec<u32>>) {
-        self.cache.insert(key, value);
-    }
-}
-
 pub(crate) struct BuildInfo {
     tagger: Arc<Tagger>,
-    /// All known words, sorted.
-    words: Vec<String>,
-    word_indices: Vec<u32>,
-    /// lowercased word -> indices of all words which only differ in their case
+    words: WordList,
+    /// lowercased word -> indices of all words which only differ in their case from it
     casings: DefaultHashMap<String, Vec<u32>>,
     /// index of a word -> its ID, for the words in any [IntSet] so far
     ids: DefaultHashMap<u32, WordIdInt>,
-    regex_cache: RegexCache,
+    /// hash of a matcher -> the indices of the words it matches, `None` if there are too many
+    matched_words: DefaultHashMap<u64, Option<Vec<u32>>>,
     synthesizer: Option<Arc<crate::rule::synthesizer::Synthesizer>>,
     lang: String,
 }
 
 impl BuildInfo {
-    pub fn new(tagger: Arc<Tagger>, words: Vec<String>, regex_cache: RegexCache) -> Self {
-        let word_indices: Vec<_> = (0..words.len() as u32).collect();
+    pub fn new(tagger: Arc<Tagger>, words: WordList) -> Self {
         let mut casings: DefaultHashMap<String, Vec<u32>> = DefaultHashMap::default();
-        for index in &word_indices {
-            casings
-                .entry(words[*index as usize].to_lowercase())
-                .or_default()
-                .push(*index);
+        for index in 0..words.len() {
+            let word = words.get(index);
+            let is_changed = |char: char| char.to_lowercase().next() != Some(char);
+            if word.chars().any(is_changed) {
+                casings.entry(word.to_lowercase()).or_default().push(index);
+            }
         }
         let mut ids = DefaultHashMap::default();
-        assert!(words[0].is_empty());
         ids.insert(0, WordIdInt::EMPTY);
 
         BuildInfo {
             tagger,
             words,
-            word_indices,
             casings,
             ids,
-            regex_cache,
+            matched_words: Default::default(),
             synthesizer: None,
             lang: String::new(),
         }
     }
 
-    /// The word with this index.
-    pub fn word(&self, index: u32) -> &str {
-        &self.words[index as usize]
-    }
-
-    /// The indices of all words.
-    pub fn word_indices(&self) -> &[u32] {
-        &self.word_indices
+    /// All known words.
+    pub fn words(&self) -> &WordList {
+        &self.words
     }
 
     /// Indices of all words which are equal to the lowercased word, ignoring the case.
-    pub fn words_ignoring_case(&self, lower: &str) -> &[u32] {
-        self.casings.get(lower).map_or(&[], |words| words.as_slice())
+    pub fn words_ignoring_case(&self, lower: &str) -> Vec<u32> {
+        let mut indices = self.casings.get(lower).cloned().unwrap_or_default();
+        indices.extend(self.words.find(lower));
+        indices
     }
 
     /// Converts indices to IDs. Words get their ID when they are first used.
@@ -125,14 +91,12 @@ impl BuildInfo {
 
     /// The IDs of all words after everything is built, see [Tagger::word_ids].
     pub fn word_ids(&self) -> Dictionary {
-        let words = self.word_indices.iter().zip(&self.words);
-        Dictionary::new(words.filter(|(_, word)| !word.is_empty()).filter_map(|(index, word)| {
-            let id = match self.ids.get(index) {
-                Some(id) => *id,
-                None if self.tagger.readings.contains(word) => return None,
-                None => WordIdInt::IN_NO_SET,
-            };
-            Some((word.clone(), id.to_bytes().to_vec()))
+        let indices = (1..self.words.len()).into_par_iter().filter(|index| {
+            self.ids.contains_key(index) || !self.tagger.readings.contains(self.words.get(*index))
+        });
+        Dictionary::new(indices.collect::<Vec<u32>>().iter().map(|index| {
+            let id = self.ids.get(index).copied().unwrap_or(WordIdInt::IN_NO_SET);
+            (self.words.get(*index).to_string(), id.to_bytes().to_vec())
         }))
     }
 
@@ -140,8 +104,8 @@ impl BuildInfo {
         &self.tagger
     }
 
-    pub fn mut_regex_cache(&mut self) -> &mut RegexCache {
-        &mut self.regex_cache
+    pub fn matched_words(&mut self) -> &mut DefaultHashMap<u64, Option<Vec<u32>>> {
+        &mut self.matched_words
     }
 
     pub fn set_lang(&mut self, lang: String) {
@@ -1146,6 +1110,7 @@ impl Rule {
             // fields below need information from rule group / category, so are set later
             id: Index::default(),
             name: String::new(),
+            variant: None,
             category_name: String::new(),
             category_type: None,
             enabled: true,

@@ -283,34 +283,35 @@ mod build {
         manual: &[std::path::PathBuf],
         kind: SynthesizerKind,
     ) -> Synthesizer {
+        use rayon::prelude::*;
         use std::convert::TryFrom;
-        use std::io::{BufRead, BufReader};
 
         let mut synthesizer = Synthesizer::new(kind);
 
-        if let Ok(file) = std::fs::File::open(synth_dump) {
-            let mut tag_ids: HashMap<String, u16> = HashMap::new();
-            let mut forms: HashMap<String, Vec<(String, u16)>> = HashMap::new();
-            for line in BufReader::new(file).lines().flatten() {
-                // the lemma can contain `|`, the tag can not
-                let (lemma, tag, form) = match line
-                    .split_once('\t')
-                    .and_then(|(key, form)| Some((key.rsplit_once('|')?, form)))
-                {
-                    Some(((lemma, tag), form)) => (lemma, tag, form),
-                    None => continue,
-                };
+        if let Ok(text) = std::fs::read_to_string(synth_dump) {
+            let mut lines: Vec<(&str, &str, &str)> = text
+                .par_lines()
+                .filter_map(|line| {
+                    let (key, form) = line.trim_end_matches('\r').split_once('\t')?;
+                    // the lemma can contain `|`, the tag can not
+                    let (lemma, tag) = key.rsplit_once('|')?;
+                    Some((lemma, form, tag))
+                })
+                .collect();
+            // the forms of a lemma have to keep their order
+            lines.par_sort_by(|(lemma, _, _), (other_lemma, _, _)| lemma.cmp(other_lemma));
+
+            let mut tag_ids: HashMap<&str, u16> = HashMap::new();
+            let mut entries = Vec::with_capacity(lines.len());
+            for (lemma, form, tag) in lines {
                 let next_id = u16::try_from(tag_ids.len()).expect("there are less than 65536 tags");
-                let tag_id = *tag_ids.entry(tag.to_string()).or_insert(next_id);
+                let tag_id = *tag_ids.entry(tag).or_insert(next_id);
                 if next_id == tag_id {
                     synthesizer.tags.push(tag.to_string());
                 }
-                forms
-                    .entry(lemma.to_string())
-                    .or_default()
-                    .push((form.to_string(), tag_id));
+                entries.push((lemma, form, tag_id));
             }
-            synthesizer.forms = Inflections::new(forms);
+            synthesizer.forms = Inflections::new(&entries);
         }
 
         for path in manual {
