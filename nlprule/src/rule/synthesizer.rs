@@ -66,6 +66,11 @@ impl Synthesizer {
         self.removed.entry((lemma, pos)).or_default().push(form);
     }
 
+    /// Whether the dictionary has forms of `lemma`.
+    pub fn contains(&self, lemma: &str) -> bool {
+        self.forms.contains(lemma)
+    }
+
     /// Lookup all inflected forms of `lemma` with POS tag `pos`.
     /// Mirrors `BaseSynthesizer.lookup`.
     pub fn lookup(&self, lemma: &str, pos: &str) -> Vec<String> {

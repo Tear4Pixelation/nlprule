@@ -37,6 +37,7 @@ struct BuildFilePaths {
     chunker_path: PathBuf,
     disambiguation_path: PathBuf,
     grammar_path: PathBuf,
+    java_rules_path: PathBuf,
     multiword_tag_path: PathBuf,
     common_words_path: PathBuf,
     regex_cache_path: PathBuf,
@@ -60,6 +61,7 @@ impl BuildFilePaths {
             chunker_path: p.join("chunker.json"),
             disambiguation_path: p.join("disambiguation.xml"),
             grammar_path: p.join("grammar.xml"),
+            java_rules_path: p.join("java_rules.xml"),
             multiword_tag_path: p.join("tags/multiwords.txt"),
             common_words_path: p.join("common.txt"),
             regex_cache_path: p.join("regex_words.bin"),
@@ -241,6 +243,9 @@ pub fn compile(
     build_info.set_lang(lang_code.clone());
     info!("Creating grammar rules.");
     let mut rules = Rules::from_xml(&paths.grammar_path, &mut build_info, rules_lang_options, filter_data);
+    if lang_code.trim() == "de" {
+        rules.read_exceptions(&paths.java_rules_path, &mut build_info);
+    }
     if !keep_examples {
         rules.remove_examples();
         tokenizer.remove_examples();

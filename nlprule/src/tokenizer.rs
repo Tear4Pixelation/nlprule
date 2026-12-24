@@ -194,6 +194,9 @@ pub struct Tokenizer {
     pub(crate) lang_options: TokenizerLangOptions,
     /// CJK segmenter used to split whitespace-less text into words.
     pub(crate) cjk: Option<cjk::CjkSegmenter>,
+    /// Built when it is needed first
+    #[serde(skip)]
+    pub(crate) index: once_cell::sync::OnceCell<crate::rule::index::RuleIndex>,
 }
 
 impl Tokenizer {
@@ -268,17 +271,23 @@ impl Tokenizer {
         let n = id.map_or(self.rules.len(), |id| {
             self.rules.iter().position(|x| x.id == *id).unwrap()
         });
+        let index = self.index.get_or_init(|| {
+            crate::rule::index::RuleIndex::new(self.rules.iter().map(|rule| &rule.engine), true)
+        });
+        // the rules never change the text of the words
+        let mut candidates = index.candidates(&MatchSentence::new(&sentence.clone().into_sentence()));
+        candidates.retain(|rule| (*rule as usize) < n);
         let mut i = 0;
 
-        while i < n {
+        while i < candidates.len() {
             let complete_sentence = sentence.clone().into_sentence();
             let match_sentence = MatchSentence::new(&complete_sentence);
 
-            let result = self.rules[i..n]
+            let result = candidates[i..]
                 .maybe_par_iter()
                 .enumerate()
                 .filter_map(|(j, rule)| {
-                    let changes = rule.apply(&match_sentence);
+                    let changes = self.rules[*rule as usize].apply(&match_sentence);
                     if changes.is_empty() {
                         None
                     } else {
@@ -288,10 +297,10 @@ impl Tokenizer {
                 .find_first(|_| true);
 
             if let Some((index, changes)) = result {
-                self.rules[index].change(&mut sentence, changes);
+                self.rules[candidates[index] as usize].change(&mut sentence, changes);
                 i = index + 1;
             } else {
-                i = n;
+                i = candidates.len();
             }
         }
 

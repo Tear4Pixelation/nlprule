@@ -103,14 +103,16 @@ impl Matcher {
         let matches = match &self.matcher {
             either::Left(string_or_idx) => match string_or_idx {
                 either::Left(string) => {
-                    // LT treats the typographic apostrophe like the ASCII
-                    // one when comparing token text ("were’re" ~ "were're")
-                    let norm = |s: &str| s.replace('\u{2019}', "'");
+                    // the typographic apostrophe is the same as the ASCII one ("were’re" ~ "were're")
+                    fn normalized(text: &str) -> impl Iterator<Item = char> + '_ {
+                        text.chars().map(|c| if c == '\u{2019}' { '\'' } else { c })
+                    }
                     if case_sensitive {
-                        string.as_str() == input || norm(string.as_str()) == norm(input)
+                        normalized(string).eq(normalized(input))
                     } else {
-                        UniCase::new(string.as_str()) == UniCase::new(input)
-                            || UniCase::new(norm(string.as_str())) == UniCase::new(norm(input))
+                        normalized(string)
+                            .flat_map(char::to_lowercase)
+                            .eq(normalized(input).flat_map(char::to_lowercase))
                     }
                 }
                 either::Right(id) => {

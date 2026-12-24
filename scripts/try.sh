@@ -1,18 +1,48 @@
 #!/usr/bin/env bash
-# Builds the tools and compiles and checks languages at the same time. Usage: scripts/try.sh <lang>...
+# Builds the tools, compiles languages and checks sentences with them, all in parallel.
+# Usage: [SIZES=1] scripts/try.sh <lang>...
+# Results are in storage/slim: <lang>.<corpus>.jsonl for the examples of the rules (corpus), natural sentences
+# (tatoeba).
 set -u
+# each part is checked with one thread
+PARTS=6
+export RAYON_NUM_THREADS=1
+export NLPRULE_DATE_ANCHOR=2014-01-01
+out=storage/slim
 cargo build --release -p nlprule --features compile,bin,zh,ja --bins 2>&1 | grep -E "^error" -A14 && exit 1
-mkdir -p storage/slim
-cp target/release/{check_server,compile,sizes,run} storage/slim/
+mkdir -p "$out"
+cp target/release/{check_server,compile,sizes,run} "$out/"
+
+check() { # <lang> <corpus> <sentences>
+    local lang=$1 corpus=$2 sentences=$3 temp
+    [ -f "$sentences" ] || return
+    temp=$(mktemp -d "$out/check.XXXX")
+    split -n "l/$PARTS" -d "$sentences" "$temp/part"
+    local started=$(date +%s%N)
+    for part in "$temp"/part??; do
+        "$out/check_server" "$out/${lang}_tokenizer.bin" "$out/${lang}_rules.bin" "$lang" < "$part" > "$part.jsonl" 2>> "$temp/log" &
+    done
+    wait
+    cat "$temp"/part??.jsonl > "$out/$lang.$corpus.jsonl"
+    echo "$lang $corpus: $(wc -l < "$out/$lang.$corpus.jsonl") sentences in $((($(date +%s%N) - started) / 1000000)) ms," \
+        "$(grep -c '"PANIC"' "$out/$lang.$corpus.jsonl") panics"
+    rm -r "$temp"
+}
+
 for lang in "$@"; do
     (
-        rm -f "storage/slim/${lang}_rules.bin"
-        bash scripts/baseline.sh storage/slim storage/slim "$lang"
-        storage/slim/sizes storage/slim/"$lang"_{tokenizer,rules}.bin | grep -v unique | grep -E "^(tagger |rules |multitoken|speller|synthesizer|total|chunker)"
-        for part in tokenizer rules; do
-            echo "$lang $part: $(brotli -q 9 -w 24 -c "storage/slim/${lang}_$part.bin" | wc -c) bytes compressed"
-        done
-    ) > "storage/slim/$lang.out" 2>&1 &
+        rm -f "$out/${lang}_rules.bin"
+        env -u RAYON_NUM_THREADS "$out/compile" --build-dir "data/lang/$lang" --tokenizer-out "$out/${lang}_tokenizer.bin" \
+            --rules-out "$out/${lang}_rules.bin" > "$out/$lang.compile.log" 2>&1 || tail -3 "$out/$lang.compile.log"
+        check "$lang" corpus "storage/corpus/$lang.txt" &
+        check "$lang" tatoeba "data/tatoeba/$lang.txt" &
+        if [ -n "${SIZES:-}" ]; then
+            for part in tokenizer rules; do
+                echo "$lang $part: $(brotli -q 9 -w 24 -c "$out/${lang}_$part.bin" | wc -c) bytes compressed" &
+            done
+        fi
+        wait
+    ) > "$out/$lang.out" 2>&1 &
 done
 wait
-for lang in "$@"; do cat "storage/slim/$lang.out"; done
+for lang in "$@"; do cat "$out/$lang.out"; done

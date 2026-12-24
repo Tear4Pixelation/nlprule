@@ -289,18 +289,38 @@ impl<'a> ExactSizeIterator for StrictTagIter<'a> {
     }
 }
 
+const MAX_COMPOUND_PARTS: usize = 4;
+
+/// Names and endings which look like the last part of a compound, but are none ("Vögelchen")
+const NO_COMPOUND_ENDS: &[&str] = &["Chen", "Lein", "Isch", "Lich"];
+
+/// Prefixes of German verbs. Verbs with other prefixes are in the dictionary.
+const VERB_PREFIXES: &[&str] = &[
+    "ab", "an", "auf", "aus", "be", "bei", "durch", "ein", "ent", "er", "fort", "her", "heran",
+    "heraus", "herein", "herum", "herunter", "hin", "hinaus", "hinein", "hoch", "los", "mit",
+    "nach", "nieder", "raus", "rein", "rum", "runter", "um", "unter", "ver", "voll", "vor",
+    "voran", "vorbei", "weg", "weiter", "wieder", "zer", "zu", "zurück", "zusammen", "über",
+];
+
 /// An iterator over [WordData].
 pub struct TagIter<'a> {
     tagger: &'a Tagger,
     tag_iter: StrictTagIter<'a>,
     prefix: Option<&'a str>,
+    /// A compound like "Hausbau" is no verb although its last part is one
+    skip_verbs: bool,
 }
 
 impl<'a> Iterator for TagIter<'a> {
     type Item = WordData<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.tag_iter.next().map(|data| {
+        let skip_verbs = self.skip_verbs;
+        let mut readings = self
+            .tag_iter
+            .by_ref()
+            .filter(|data| !(skip_verbs && data.pos().as_str().starts_with("VER")));
+        readings.next().map(|data| {
             let lemma = if let Some(prefix) = &self.prefix {
                 self.tagger
                     .id_word(format!("{}{}", prefix, data.lemma().as_str().to_lowercase()).into())
@@ -314,11 +334,6 @@ impl<'a> Iterator for TagIter<'a> {
 }
 
 impl<'a> FusedIterator for TagIter<'a> {}
-impl<'a> ExactSizeIterator for TagIter<'a> {
-    fn len(&self) -> usize {
-        self.tag_iter.len()
-    }
-}
 
 /// The lexical tagger.
 /// Created from a dictionary that looks like this:
@@ -383,6 +398,32 @@ impl Tagger {
     /// - Adds tags for the lower variant of the word (if `add_lower` is `AddLower::Always`).
     /// - Adds tags for the lower variant of the word if no [WordData] is found otherwise.
     /// (if `add_lower` is `AddLower::IfEmpty`).
+    /// Whether a text consists of known words, so that it can be the start of a German compound.
+    fn is_compound_start(&self, text: &str, max_parts: usize) -> bool {
+        const MIN_PART_LENGTH: usize = 3;
+        // letters between the parts
+        const LINKS: &[&str] = &["", "-", "s", "es", "n", "en", "er", "e"];
+        let is_word = |part: &str| {
+            part.chars().count() >= MIN_PART_LENGTH
+                && (self.is_known(&part.to_lowercase())
+                    || self.is_known(&crate::utils::apply_to_first(part, |c| {
+                        c.to_uppercase().collect()
+                    })))
+        };
+        if LINKS
+            .iter()
+            .filter_map(|link| text.strip_suffix(link))
+            .any(|part| is_word(part) || self.is_known(part))
+        {
+            return true;
+        }
+        max_parts > 2
+            && text
+                .char_indices()
+                .skip(MIN_PART_LENGTH)
+                .any(|(i, _)| is_word(&text[i..]) && self.is_compound_start(&text[..i], max_parts - 1))
+    }
+
     fn get_strict_tags(&self, word: &str, add_lower: AddLower) -> StrictTagIter {
         let tag_iter = self.get_raw(&word);
         let lower_tag_iter = if (matches!(add_lower, AddLower::Always)
@@ -512,10 +553,11 @@ impl Tagger {
                 },
             ),
             prefix: None,
+            skip_verbs: false,
         };
 
         // compound splitting heuristic, seems to work reasonably well
-        if use_compound_split_heuristic && tags.len() == 0 {
+        if use_compound_split_heuristic && tags.tag_iter.len() == 0 {
             let n_chars = word.chars().count() as isize;
 
             if n_chars >= 7 {
@@ -529,6 +571,10 @@ impl Tagger {
                 let starts_with_uppercase = word.chars().next().map_or(false, |x| x.is_uppercase());
 
                 for i in indices {
+                    let is_verb_prefix = VERB_PREFIXES.contains(&word[..i].to_lowercase().as_str());
+                    if !is_verb_prefix && !self.is_compound_start(&word[..i], MAX_COMPOUND_PARTS) {
+                        continue;
+                    }
                     let next = if starts_with_uppercase {
                         crate::utils::apply_to_first(&word[i..], |c| c.to_uppercase().collect())
                     } else {
@@ -544,11 +590,12 @@ impl Tagger {
                         },
                     );
 
-                    if next_tags.len() != 0 {
+                    if next_tags.len() != 0 && !NO_COMPOUND_ENDS.contains(&next.as_str()) {
                         tags = TagIter {
                             tagger: &self,
                             tag_iter: next_tags,
                             prefix: Some(&word[..i]),
+                            skip_verbs: !is_verb_prefix,
                         };
                         break;
                     }

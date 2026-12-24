@@ -1,3 +1,4 @@
+use crate::utils::finite_regex::matching_texts;
 use bimap::BiMap;
 use fs_err::File;
 use log::warn;
@@ -279,45 +280,6 @@ impl MultiwordTagger {
     }
 }
 
-/// If the regex is a pure alternation of literals (e.g. the generated
-/// simple-replace rules), returns the lowercased literals. A quick way to find all words which can match it.
-fn literal_alternatives(regex: &Regex) -> Option<Vec<String>> {
-    // strip the full-match wrapper added by from_java_regex
-    let inner = regex
-        .as_str()
-        .strip_prefix("^(?:")
-        .and_then(|x| x.strip_suffix(")$"))?;
-
-    inner
-        .split('|')
-        .map(|alternative| {
-            let mut word = String::new();
-            let mut chars = alternative.chars();
-
-            while let Some(char) = chars.next() {
-                match char {
-                    // case-insensitive regexes were rewritten by `from_java_regex` into
-                    // single-char classes (e.g. `[wW][oO][rR][dD]`); undo that representation
-                    '[' => {
-                        let first = chars.next()?;
-                        let second = chars.next()?;
-                        if chars.next() != Some(']') || !first.to_lowercase().eq(second.to_lowercase()) {
-                            return None;
-                        }
-                        word.extend(first.to_lowercase());
-                    }
-                    ']' | '\\' | '.' | '^' | '$' | '?' | '*' | '+' | '(' | ')' | '{' | '}' => {
-                        return None;
-                    }
-                    _ => word.extend(char.to_lowercase()),
-                }
-            }
-
-            Some(word).filter(|word| !word.is_empty())
-        })
-        .collect()
-}
-
 impl TextMatcher {
     pub(in crate::compile) fn new(matcher: Matcher, info: &mut BuildInfo) -> Self {
         // can not cache a matcher that depends on the graph
@@ -349,8 +311,8 @@ impl TextMatcher {
     fn matching_words(matcher: &Matcher, regex: &Regex, info: &BuildInfo) -> Option<Vec<u32>> {
         let is_match = |index: &u32| matcher.is_match(info.word(*index), None, None);
 
-        let words: Vec<u32> = match literal_alternatives(regex).filter(|_| !matcher.negate) {
-            // a pure alternation of literals can be looked up instead of matching every word against the regex
+        let words: Vec<u32> = match matching_texts(regex.as_str()).filter(|_| !matcher.negate) {
+            // a regex which only matches a few texts can be looked up instead of matching every word against the regex
             Some(literals) => {
                 let mut words: Vec<_> = literals
                     .iter()
@@ -521,6 +483,22 @@ impl Rules {
             filter_data,
             builtin_lang: None,
             regex_rules,
+            exceptions: Default::default(),
+            index: Default::default(),
+        }
+    }
+
+    /// Reads the exceptions of the rules which are implemented in code, written by `build/JavaRuleExporter.java`.
+    pub(in crate::compile) fn read_exceptions<P: AsRef<Path>>(&mut self, path: P, build_info: &mut BuildInfo) {
+        let options = RulesLangOptions::default();
+        let rules = Rules::from_xml(path, build_info, options, Default::default());
+        for rule in rules.rules {
+            if let crate::rule::engine::Engine::Token(engine) = rule.engine {
+                // category/rule/number
+                let id = rule.id.to_string();
+                let id = id.split('/').nth(1).unwrap_or_default().to_string();
+                self.exceptions.entry(id).or_default().extend(engine.antipatterns);
+            }
         }
     }
 }
@@ -611,6 +589,7 @@ impl Tokenizer {
             multiword_tagger,
             rules,
             cjk,
+            index: Default::default(),
             lang_options,
         })
     }

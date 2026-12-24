@@ -128,3 +128,7 @@ required-features = ["bin"]
 [[bin]]
 name = "sizes"
 required-features = ["bin"]
+
+[[bin]]
+name = "speed"
+required-features = ["bin"]

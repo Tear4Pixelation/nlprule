@@ -52,6 +52,11 @@ pub struct Rules {
     /// sentence like the pattern rules.
     #[serde(default)]
     pub(crate) regex_rules: Vec<crate::rule::regex_rule::RegexRuleDef>,
+    /// Exceptions of the rules which are implemented in code
+    pub(crate) exceptions: crate::rule::Exceptions,
+    /// Built when it is needed first
+    #[serde(skip)]
+    pub(crate) index: once_cell::sync::OnceCell<crate::rule::index::RuleIndex>,
 }
 
 
@@ -121,25 +126,6 @@ fn clean_overlapping(suggestions: Vec<Suggestion>, lang: Option<&str>) -> Vec<Su
             continue;
         }
 
-        // LT's HTTP API reports every firing rule for a span; exact-same-span
-        // suggestions are both kept ONLY when one of them is a builtin text
-        // family (e.g. es COMILLAS + ES_UNPAIRED, DE_VERBAGREEMENT).  For two
-        // XML rules the v7 keep-one semantics apply: the port tagger makes
-        // some XML rules over-fire on spans where LT fires a different rule,
-        // and surfacing both adds only-nlprule events (v8 regression).
-        if cur_from == prev_from && cur_to == prev_to && rule_match.source() != prev.source() {
-            let fam = crate::builtins::text_family_ids(lang);
-            let either_builtin =
-                fam.contains(&rule_match.source()) || fam.contains(&prev.source());
-            if either_builtin {
-                clean.push(prev);
-                prev = rule_match;
-                let span = prev.span().char().clone();
-                prev_from = span.start;
-                prev_to = span.end;
-                continue;
-            }
-        }
         // overlapping: CleanOverlappingFilter semantics — language priority
         let priority_of = |sugg: &Suggestion| -> isize {
             crate::rule::priorities::priority_for_id(lang, sugg.source()) as isize
@@ -244,6 +230,7 @@ impl Rules {
 
     /// All rules ordered by priority (mutable).
     pub fn rules_mut(&mut self) -> &mut [Rule] {
+        self.index = Default::default();
         &mut self.rules
     }
 
@@ -382,14 +369,20 @@ impl Rules {
             sentence,
             self.builtin_lang.as_deref(),
         ));
-        out.extend(crate::builtins::de_verbagreement(
-            sentence,
+        if let (Some("de"), Some(synthesizer), Some(speller)) = (
             self.builtin_lang.as_deref(),
-        ));
-        out.extend(crate::builtins::de_subject_verb_agreement(
-            sentence,
-            self.builtin_lang.as_deref(),
-        ));
+            self.synth.as_deref(),
+            self.filter_data.speller.as_ref(),
+        ) {
+            out.extend(crate::rule::german::apply(
+                sentence,
+                crate::rule::german::Resources {
+                    exceptions: &self.exceptions,
+                    synthesizer,
+                    speller,
+                },
+            ));
+        }
         out.extend(crate::builtins::ru_verb_conjugation(
             sentence,
             self.builtin_lang.as_deref(),
@@ -473,10 +466,13 @@ impl Rules {
         let plain_sentence = sentence;
         let sentence = MatchSentence::new(sentence);
 
-        let mut output: Vec<(usize, Suggestion)> = self
-            .rules
+        let index = self.index.get_or_init(|| {
+            crate::rule::index::RuleIndex::new(self.rules.iter().map(|rule| &rule.engine), false)
+        });
+        let mut output: Vec<(usize, Suggestion)> = index
+            .candidates(&sentence)
             .maybe_par_iter()
-            .enumerate()
+            .map(|i| (*i as usize, &self.rules[*i as usize]))
             .filter(|(_, rule)| rule.enabled())
             .map(|(i, rule)| {
                 let mut output = Vec::new();
@@ -779,6 +775,8 @@ where
             filter_data: Default::default(),
             builtin_lang: None,
             regex_rules: Vec::new(),
+            exceptions: Default::default(),
+            index: Default::default(),
         }
     }
 }

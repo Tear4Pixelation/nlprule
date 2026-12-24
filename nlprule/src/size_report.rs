@@ -5,6 +5,7 @@ use crate::filter::Filter;
 use crate::rule::engine::composition::{Atom, Composition, Matcher, PosMatcher, TextMatcher};
 use crate::rule::engine::Engine;
 use crate::rule::Unification;
+use crate::types::Sentence;
 use crate::utils::codec;
 use crate::{Rules, Tokenizer};
 use serde::Serialize;
@@ -121,6 +122,22 @@ impl Rules {
             ("synthesizer", codec::to_bytes(&self.synth)),
             ("rules", rules),
         ]
+    }
+
+    /// The time each enabled rule takes to check the sentences.
+    pub fn time_per_rule(&self, sentences: &[Sentence]) -> Vec<(std::time::Duration, String)> {
+        let enabled = self.rules.iter().filter(|rule| rule.enabled());
+        enabled
+            .map(|rule| {
+                let start = std::time::Instant::now();
+                for sentence in sentences {
+                    let sentence = crate::rule::MatchSentence::new(sentence);
+                    let data = Some(&self.filter_data);
+                    rule.apply_with_synth(&sentence, self.synth.as_deref(), data).count();
+                }
+                (start.elapsed(), rule.id().to_string())
+            })
+            .collect()
     }
 
     /// Serialized size of the components of this rule set.

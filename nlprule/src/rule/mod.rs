@@ -17,14 +17,21 @@ pub mod filter_data;
 pub mod filter_java;
 pub(crate) mod disambiguation;
 pub(crate) mod engine;
+pub(crate) mod german;
 pub(crate) mod grammar;
 pub mod id;
+pub(crate) mod index;
 pub(crate) mod post_filter;
 pub(crate) mod priorities;
 pub mod regex_rule;
 pub mod synthesizer;
 
 use engine::Engine;
+
+/// The exceptions of the rules which are implemented in code, by the ID of the rule.
+pub(crate) type Exceptions =
+    std::collections::BTreeMap<String, Vec<crate::utils::codec::Shared<engine::AntiPattern>>>;
+
 
 pub(crate) use engine::composition::{MatchGraph, MatchSentence};
 pub use grammar::Example;
