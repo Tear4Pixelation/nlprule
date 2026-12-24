@@ -563,8 +563,7 @@ mod regex {
         }
         regex = regex.replace("(?-)", "");
         // quantifier immediately followed by a brace quantifier (pl
-        // JEDNOSTKA_LICZBA `\d+{1,4}r`): drop the redundant first
-        // quantifier, keeping the more specific brace repetition
+        // JEDNOSTKA_LICZBA `\d+{1,4}r`): only one of them is needed
         {
             let b = regex.as_bytes();
             let mut out = String::with_capacity(regex.len());
@@ -595,6 +594,13 @@ mod regex {
                             j += 1;
                         }
                         if digits && j < b.len() && b[j] == b'}' {
+                            // `(X*){n,m}` is the same as `X*`, and `(X+){1,m}` as `X+`
+                            let is_one_or_more = c == b'+' && regex[i + 2..j].split(',').next() == Some("1");
+                            if c == b'*' || is_one_or_more {
+                                out.push(c as char);
+                                i = j + 1;
+                                continue;
+                            }
                             // skip the redundant quantifier character
                             i += 1;
                             continue;
@@ -916,7 +922,8 @@ mod regex {
 
         #[test]
         fn nested_quantifiers() {
-            assert!(from_java_regex(r"[0-9,.]*{1,}", false, false).is_err())
+            assert_eq!(from_java_regex(r"[0-9,.]*{1,30}", true, false).unwrap(), "[0-9,.]*");
+            assert_eq!(from_java_regex(r"[0-9]+{1,4}", true, false).unwrap(), "[0-9]+");
         }
     }
 }

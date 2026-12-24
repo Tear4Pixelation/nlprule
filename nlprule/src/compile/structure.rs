@@ -1739,11 +1739,14 @@ pub fn extract_regex_rule_defs(raw_xml: &str) -> Vec<crate::rule::regex_rule::Re
                     let group = child.attribute("no").and_then(|number| number.parse().ok()).unwrap_or(1);
                     match (child.attribute("regexp_match"), child.attribute("regexp_replace")) {
                         (Some(pattern), Some(replacement)) => {
-                            let regex = Regex::new(pattern.to_string());
-                            if regex.try_compile().is_err() {
-                                log::warn!("regex rule {}: match regexp_match cannot compile", source);
-                                continue;
-                            }
+                            let regex = super::utils::from_java_regex(pattern, true, false).map(Regex::new);
+                            let regex = match regex {
+                                Ok(regex) if regex.try_compile().is_ok() => regex,
+                                _ => {
+                                    log::warn!("regex rule {}: match regexp_match cannot compile", source);
+                                    continue;
+                                }
+                            };
                             parts.push(RegexSugPart::GroupMatch { group, regex, replace: replace_parts(replacement) });
                         }
                         _ => parts.push(RegexSugPart::Group(group)),

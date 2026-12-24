@@ -18,6 +18,7 @@ use crate::{
             Engine,
         },
         id::Category,
+        post_filter::PostFilter,
         DisambiguationRule, Rule,
     },
     rules::{Rules, RulesLangOptions},
@@ -414,13 +415,13 @@ impl Rules {
 
         // Whether these rules match is not known if a part of the others is missing
         rules.retain(|rule| match &rule.post_filter {
-            Some(crate::rule::post_filter::PostFilter::SuppressIfAny { rule_ids }) => !rule_ids.iter().any(|id| incomplete_rules.contains(id)),
+            Some(PostFilter::SuppressIfAny { rule_ids }) => !rule_ids.iter().any(|id| incomplete_rules.contains(id)),
             _ => true,
         });
 
-        // regex rules in a group with pattern rules are read with those
+        // regex rules in a group with pattern rules are read with those, unless one of them could not be
         let ids: HashSet<String> = rules.iter().map(|rule| rule.id.to_string()).collect();
-        regex_rules.retain(|rule| !ids.contains(&rule.source));
+        regex_rules.retain(|rule| !ids.contains(&rule.source) || incomplete_rules.contains(&rule.source));
 
         if !errors.is_empty() {
             let mut errors: Vec<(String, usize)> = errors.into_iter().collect();
