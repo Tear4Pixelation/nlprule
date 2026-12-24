@@ -210,6 +210,7 @@ pub mod preprocess {
                         name: parent.attribute("name").unwrap().to_owned(),
                         kind: parent.attribute("type").map(|x| x.to_owned()),
                         default: parent.attribute("default").map(|x| x.to_owned()),
+                        tags: parent.attribute("tags").map(|x| x.to_owned()),
                     })
                 } else {
                     None
@@ -237,6 +238,8 @@ pub struct Category {
     pub name: String,
     pub kind: Option<String>,
     pub default: Option<String>,
+    /// Rule metadata tags like on a rule, e.g. "picky".
+    pub tags: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -607,7 +610,7 @@ pub struct Rule {
     pub premium: Option<String>,
     /// LT 6.x tone tags; accepted but unused.
     pub tone_tags: Option<String>,
-    /// LT 6.5 attributes parsed but not differentiated
+    /// How many earlier matches a text must have before the rule reports one (only for repeated words)
     #[serde(default, rename = "min_prev_matches")]
     pub min_prev_matches: Option<String>,
     #[serde(default, rename = "distance_tokens")]
@@ -1358,10 +1361,14 @@ pub fn read_rules<P: AsRef<std::path::Path>>(
                     RuleContainer::Rule(rule) => {
                         vec![Ok((rule, None, category))]
                     }
-                    RuleContainer::RuleGroup(rule_group) => flatten_group!(rule_group, category)
-                        .into_iter()
-                        .map(Ok)
-                        .collect(),
+                    RuleContainer::RuleGroup(mut rule_group) => {
+                        for rule in &mut rule_group.rules {
+                            if rule.min_prev_matches.is_none() {
+                                rule.min_prev_matches = rule_group.min_prev_matches.clone();
+                            }
+                        }
+                        flatten_group!(rule_group, category).into_iter().map(Ok).collect()
+                    }
                     RuleContainer::Unification(unification) => {
                         unifications.push(unification);
 
@@ -1722,6 +1729,7 @@ pub fn extract_regex_rule_defs(raw_xml: &str) -> Vec<crate::rule::regex_rule::Re
         .filter(|c| c.is_element() && c.tag_name().name() == "category")
     {
         let category_id = node.attribute("id").unwrap_or("MISC").to_string();
+        let category_on = default_on(node) && !has_picky(node);
 
         for group_or_rule in node
             .children()
@@ -1739,7 +1747,7 @@ pub fn extract_regex_rule_defs(raw_xml: &str) -> Vec<crate::rule::regex_rule::Re
                     Some(id) => id.to_string(),
                     None => continue,
                 };
-                let enabled = default_on(group_or_rule) && !has_picky(group_or_rule);
+                let enabled = category_on && default_on(group_or_rule) && !has_picky(group_or_rule);
                 let source = format!("{}/{}/{}", category_id, rule_id, 0);
                 if let Some(def) = def_from_rule(group_or_rule, regexp, source, enabled) {
                     defs.push(def);
@@ -1747,7 +1755,7 @@ pub fn extract_regex_rule_defs(raw_xml: &str) -> Vec<crate::rule::regex_rule::Re
             } else {
                 // rulegroup
                 let group_id = group_or_rule.attribute("id").unwrap_or_default().to_string();
-                let group_on = default_on(group_or_rule);
+                let group_on = category_on && default_on(group_or_rule);
                 let group_picky = has_picky(group_or_rule);
                 let mut n = 0usize;
                 for child in group_or_rule

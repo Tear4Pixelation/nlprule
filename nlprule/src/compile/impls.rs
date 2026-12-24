@@ -375,7 +375,14 @@ impl Rules {
         options: RulesLangOptions,
         filter_data: crate::rule::filter_data::FilterData,
     ) -> Self {
-        let (rules, mut regex_rules) = super::parse_structure::read_rules(path);
+        let (mut rules, mut regex_rules) = super::parse_structure::read_rules(path.as_ref());
+        let first_style_rule = rules.len();
+        let style_path = path.as_ref().with_file_name("style.xml");
+        if style_path.exists() {
+            let (style_rules, style_regex_rules) = super::parse_structure::read_rules(style_path);
+            rules.extend(style_rules);
+            regex_rules.extend(style_regex_rules.into_iter().filter(|rule| rule.enabled));
+        }
         if std::env::var("NLPRULE_NO_REGEX_RULES").is_ok() {
             regex_rules = Vec::new();
         }
@@ -383,7 +390,8 @@ impl Rules {
 
         let rules: Vec<_> = rules
             .into_iter()
-            .filter_map(|x| match x {
+            .enumerate()
+            .filter_map(|(i, x)| match x {
                 Ok((rule_structure, group, category)) => {
                     let category = category.expect("grammar rules must have category");
                     let id = Category::new(category.id.as_str());
@@ -429,7 +437,11 @@ impl Rules {
                             .as_ref()
                             .and_then(|g| g.tags.as_deref())
                             .map(|x| x.split_whitespace().any(|t| t == "picky"))
-                            .unwrap_or(false);
+                            .unwrap_or(false)
+                        || category
+                            .tags
+                            .as_deref()
+                            .map_or(false, |tags| tags.split_whitespace().any(|tag| tag == "picky"));
 
                     let category_on = match category.default.as_deref() {
                         Some("off") | Some("temp_off") => false,
@@ -444,6 +456,14 @@ impl Rules {
                         },
                         |x| x.clone(),
                     );
+
+                    // rules about repeated words need the matches in the text before, which are not counted here
+                    let needs_repetition =
+                        rule_structure.min_prev_matches.as_deref().map_or(false, |matches| matches != "0");
+                    let is_enabled = category_on && group_on && rule_on && !picky_off && !needs_repetition;
+                    if i >= first_style_rule && !is_enabled {
+                        return None;
+                    }
 
                     let rid_for_errors = rule_structure
                         .id
@@ -460,7 +480,7 @@ impl Rules {
                                 rule.name = name;
                                 rule.category_name = category.name;
                                 rule.category_type = category.kind;
-                                rule.enabled = category_on && group_on && rule_on && !picky_off;
+                                rule.enabled = is_enabled;
                                 Some(rule)
                             } else {
                                 None
