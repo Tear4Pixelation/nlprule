@@ -59,6 +59,8 @@ pub struct Rules {
     /// Exceptions of the rules which are implemented in code
     pub(crate) exceptions: crate::rule::Exceptions,
     pub(crate) word_lists: crate::rule::WordLists,
+    /// Rules which consist of a word list
+    pub(crate) tables: Vec<crate::rule::tables::TableRule>,
     /// Built when it is needed first
     #[serde(skip)]
     pub(crate) index: once_cell::sync::OnceCell<crate::rule::index::RuleIndex>,
@@ -390,10 +392,6 @@ impl Rules {
             sentence,
             self.builtin_lang.as_deref(),
         ));
-        out.extend(crate::builtins::a_vs_an(
-            sentence,
-            self.builtin_lang.as_deref(),
-        ));
         out.extend(crate::builtins::arabic_punct_whitespace(
             sentence,
             self.builtin_lang.as_deref(),
@@ -432,6 +430,20 @@ impl Rules {
                 self.synth.as_deref(),
             ));
         }
+        out.extend(crate::rule::tables::apply(
+            &self.tables,
+            sentence,
+            crate::rule::tables::Resources {
+                language: self.builtin_lang.as_deref().unwrap_or(""),
+                exceptions: &self.exceptions,
+                synthesizer: self.synth.as_deref(),
+                speller: self.filter_data.speller.as_ref(),
+                spelling: self.filter_data.spelling.as_ref(),
+            },
+        ));
+        out.extend(ctx.text_suggestions.iter().filter(|suggestion| {
+            sentence.span().byte().contains(&suggestion.span().byte().start)
+        }).cloned());
         out.extend(crate::builtins::br_topo(
             sentence,
             self.builtin_lang.as_deref(),
@@ -627,6 +639,7 @@ impl Rules {
         // LT's text-level built-in rules see (previous sentence's last token,
         // numbered-list detection)
         let sentences: Vec<_> = tokenizer.pipe(text).collect();
+        let text_suggestions = std::rc::Rc::new(crate::rule::tables::apply_to_text(&self.tables, &sentences));
         let mut prev_last_token: Option<String> = None;
         let mut prev_numbered_list = false;
 
@@ -672,6 +685,7 @@ impl Rules {
                 is_only_sentence: sentences.len() == 1,
                 prev_last_token: prev_last_token.clone(),
                 prev_numbered_list,
+                text_suggestions: text_suggestions.clone(),
             };
 
             let mut sentence_suggestions = self.apply_with_context(sentence, &ctx);
@@ -829,6 +843,7 @@ where
             replace_rules: Vec::new(),
             exceptions: Default::default(),
             word_lists: Default::default(),
+            tables: Default::default(),
             index: Default::default(),
         }
     }

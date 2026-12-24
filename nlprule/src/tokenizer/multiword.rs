@@ -53,7 +53,7 @@ impl MultiwordOptions {
                 MultiwordOptions { titlecase: true, ..global(LOW_PRIORITY_TAG, true) },
                 MultiwordOptions { titlecase: true, ignore_spelling: true, ..own },
             ],
-            "nl" => vec![
+            "nl" | "de" => vec![
                 global(NO_TAG, true),
                 MultiwordOptions { ignore_spelling: true, tag: Some(NO_TAG), ..own },
             ],
@@ -62,8 +62,6 @@ impl MultiwordOptions {
                 MultiwordOptions { ignore_spelling: true, ..own },
             ],
             "uk" => vec![MultiwordOptions { first_capitalized: true, marks_all_words: true, ..Default::default() }],
-            // the phrases of German are only needed for the speller, see `builtins`
-            "de" => Vec::new(),
             _ => vec![MultiwordOptions::default()],
         }
     }

@@ -40,7 +40,7 @@ for lang in "$@"; do
         check "$lang" tatoeba "data/tatoeba/$lang.txt" &
         # the default variant is checked with the plain code
         for variant in "${DATA:-data/lang}/$lang"/variants/*; do
-            [ -d "$variant" ] && [ "$(basename "$variant")" != pt-PT ] &&
+            [ -d "$variant" ] && [[ "$(basename "$variant")" != @(pt-PT|de-DE|en-US|nl-NL) ]] &&
                 check "$(basename "$variant")" tatoeba "data/tatoeba/$lang.txt" &
         done
         if [ -n "${SIZES:-}" ]; then

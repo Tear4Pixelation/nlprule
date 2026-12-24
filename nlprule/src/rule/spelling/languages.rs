@@ -1,5 +1,5 @@
 //! What the spell checkers of single languages add: the order of the suggestions and additional ones. Ports of
-//! `MorfologikSpanishSpellerRule`, `MorfologikCatalanSpellerRule`, `MorfologikItalianSpellerRule`,
+//! `AbstractEnglishSpellerRule`, `MorfologikSpanishSpellerRule`, `MorfologikCatalanSpellerRule`, `MorfologikItalianSpellerRule`,
 //! `MorfologikPortugueseSpellerRule`, `MorfologikRussianSpellerRule` and `MorfologikUkrainianSpellerRule` of [LanguageTool](https://languagetool.org) (LGPL 2.1 or later).
 
 use super::*;
@@ -30,6 +30,24 @@ const SPANISH_PREFIXES: &str = "ultra eco tele anti auto ex extra macro mega met
     super hiper trans re g l m";
 const SPANISH_PRONOUNS: &str = "me te se nos os lo le la los las";
 const SPANISH_WORDS_BEFORE_DIGITS: &str = "en de del al a y o con";
+
+/// Parts of words which are no words on their own
+const ENGLISH_PREFIXES: &str = "re en co cl de ex es ab ty mid non bio bi op con pre mis socio proto neo geo inter multi \
+    retro extra mega meta poly para uni anti necro photo post sub auto pl ht dis est mono trans neuro hetero ultra mini \
+    hyper micro counter over overs overt under cyber hydro ergo fore pro pseudo psycho mi nano ans semi infra hypo syn adv \
+    com res resp lo ed ac al ea ge mu ma la bis ger inf tar f k l b e c d p v h r s t u w um oft i sh li ha st ins";
+const ENGLISH_LAST_PARTS: &str = "b c d e f g h j k l m n o p q r s t v w y z ll ve i ING able om ox ht wide less sly OO HHH ally ize sh st \
+    est em ward ability ware logy ting ion ions cal ted sphere ell co con com sis like full en ne ed al ans \
+    mans ti de ea ge ab rs mi tar adv re u um er es ex na ifs gs don dons la ism ma";
+/// Endings of irregular forms, the number of characters which are not part of the base form, and the tag
+const ENGLISH_ENDINGS: [(&str, usize, &str, &str); 6] = [
+    ("ed", 2, "VBD", "past tense form of the verb"),
+    ("ed", 1, "VBD", "past tense form of the verb"),
+    ("s", 1, "NNS", "plural form of the noun"),
+    ("es", 2, "NNS", "plural form of the noun"),
+    ("er", 2, "JJR", "comparative form of the adjective"),
+    ("est", 3, "JJS", "superlative form of the adjective"),
+];
 
 const CATALAN_FIRST_WORDS: &str = "amb sota no en a el els al als pel pels del dels de per un uns una unes la les teu \
     meu seu teus meus seus";
@@ -83,8 +101,9 @@ fn count_same_letters(replacements: &[Replacement], normalized_word: &str) -> us
 
 impl Spelling {
     /// `getAdditionalTopSuggestions`
-    pub(super) fn first_replacements(&self, word: &str, tagger: &Tagger) -> Option<String> {
-        match self.language.as_str() {
+    pub(super) fn first_replacements(&self, word: &str, tagger: &Tagger) -> Vec<String> {
+        let replacement = match self.language.as_str() {
+            "en" => return self.first_english(word),
             "es" => self.split_word_and_number(word, tagger, SPANISH_WORDS_BEFORE_DIGITS, 1),
             "ca" => self
                 .split_word_and_number(word, tagger, CATALAN_WORDS_BEFORE_DIGITS, 2)
@@ -96,8 +115,80 @@ impl Spelling {
                 Some(abbreviation).filter(|_| is_abbreviation)
             }
             _ => None,
-        }
+        };
+        replacement.into_iter().collect()
     }
+
+    /// The corrections of a kind which are written in the code of LanguageTool
+    pub(super) fn curated(&self, kind: char, word: &str) -> Vec<String> {
+        self.corrections.get(&format!("{}{}", kind, word)).map_or(Vec::new(), |corrections| {
+            let corrections = String::from_utf8(corrections).expect("corrections are valid UTF-8");
+            corrections.split('\t').map(String::from).collect()
+        })
+    }
+
+    fn first_english(&self, word: &str) -> Vec<String> {
+        let mut corrections = self.curated('+', word);
+        corrections.extend(self.curated('~', &word.to_lowercase()));
+        if corrections.is_empty() {
+            let plural = word.strip_suffix("ys").map(|start| format!("{}ies", start));
+            corrections.extend(plural.filter(|plural| !self.is_misspelled(plural)));
+        }
+        corrections
+    }
+
+    /// Words with a hyphen with a correction for one of the parts, `addHyphenSuggestions`
+    pub(super) fn with_corrected_part(&self, word: &str) -> Vec<String> {
+        if self.language != "en" || !word.contains('-') {
+            return Vec::new();
+        }
+        let parts: Vec<&str> = word.trim_end_matches('-').split('-').collect();
+        let correct = |index: usize| {
+            let part = parts[index];
+            let mut found = if self.is_misspelled(part) { self.weighted(part, 1) } else { return None };
+            if found.is_empty() {
+                found = self.weighted(part, 2);
+            }
+            let mut parts = parts.clone();
+            parts[index] = &found.first()?.word;
+            Some(parts.join("-"))
+        };
+        (0..parts.len()).filter_map(correct).collect()
+    }
+
+    /// Other forms of irregular words, and the word which is used in this variant of English
+    pub(super) fn adapt_english(&self, mut found: Match, word: &str, synthesizer: Option<&Synthesizer>) -> Match {
+        if let Some((forms, message)) = synthesizer.and_then(|synthesizer| self.irregular_forms(word, synthesizer)) {
+            found.message = message;
+            found.replacements.splice(0..0, forms);
+        } else if let Some(alternative) = self.dialect_alternative(&word.to_lowercase()) {
+            found.message = format!("Possible spelling mistake. '{}' is British English.", word);
+            let is_uppercase = word.starts_with(char::is_uppercase);
+            found.replacements = vec![if is_uppercase { uppercase_first_char(&alternative) } else { alternative }];
+        }
+        found.replacements.retain(|text| match (text.split_once(' '), text.rsplit_once(' ')) {
+            (Some((first, _)), Some((_, last))) => {
+                !is_in(ENGLISH_PREFIXES, &first.to_lowercase()) && !is_in(ENGLISH_LAST_PARTS, last)
+            }
+            _ => true,
+        });
+        found
+    }
+
+    /// `getIrregularFormsOrNull`
+    fn irregular_forms(&self, word: &str, synthesizer: &Synthesizer) -> Option<(Vec<String>, String)> {
+        ENGLISH_ENDINGS.iter().find_map(|(ending, length, tag, name)| {
+            let base = word.strip_suffix(ending).map(|_| &word[..word.len() - length])?;
+            let mut forms = synthesizer.lookup(base, tag);
+            forms.retain(|form| {
+                !self.is_misspelled(form) && form != word && !matches!(form.as_str(), "badder" | "baddest" | "spake")
+            });
+            let message =
+                format!("Possible spelling mistake. Did you mean {}, the {} '{}'?", forms.first()?, name, base);
+            Some((forms, message))
+        })
+    }
+
 
     /// Splits "holaMundo" and "hola2"
     fn split_word_and_number(

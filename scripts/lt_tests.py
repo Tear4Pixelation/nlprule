@@ -12,6 +12,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+# the test classes of each language; a rule which is written like "ID*" adds the wrong text to its ID
 RULES = {
     "DE_AGREEMENT": "AgreementRuleTest",
     "DE_AGREEMENT2": "AgreementRule2Test",
@@ -20,6 +21,20 @@ RULES = {
     "DE_CASE": "CaseRuleTest",
     "UK_PREP_NOUN_INFLECTION_AGREEMENT": "TokenAgreementPrepNounRuleTest",
     "UK_NUMR_NOUN_INFLECTION_AGREEMENT": "TokenAgreementNumrNounRuleTest",
+    "DE_COMPOUNDS*": "GermanCompoundRuleTest",
+    "OLD_SPELLING_RULE*": "OldSpellingRuleTest",
+    "DE_WORD_COHERENCY*": "WordCoherencyRuleTest",
+    "GERMAN_WRONG_WORD_IN_CONTEXT*": "GermanWrongWordInContextRuleTest",
+    "DE_DASH*": "DashRuleTest",
+    "EN_COMPOUNDS*": "CompoundRuleTest",
+    "EN_CONTRACTION_SPELLING": "ContractionSpellingRuleTest",
+    "EN_WORD_COHERENCY*": "WordCoherencyRuleTest",
+    "EN_SPECIFIC_CASE": "EnglishSpecificCaseRuleTest",
+    "ENGLISH_WRONG_WORD_IN_CONTEXT*": "EnglishWrongWordInContextRuleTest",
+    "EN_A_VS_AN": "AvsAnRuleTest",
+    "EN_UNPAIRED_QUOTES": "EnglishUnpairedQuotesRuleTest",
+    "EN_UNPAIRED_BRACKETS": "EnglishUnpairedBracketsRuleTest",
+    "ENGLISH_WORD_REPEAT_RULE": "EnglishWordRepeatRuleTest",
 }
 STRING = r'"((?:[^"\\]|\\.)*)"'
 
@@ -41,9 +56,18 @@ def sentences(source):
         method = code if code.startswith("public void") else method
         # one element of a list which a loop checks
         listed = "correct" in method.lower() and re.match(STRING + r"\s*(,|//|$)", code)
-        call = re.match(r"(assertGood|assertBad|assertCorrect|assertIncorrect|assertWrong|assertEmptyMatch|assertHasError)\(" + STRING, code)
+        call = re.match(r"(assertGood|assertBad|assertCorrect|assertIncorrect|assertWrong|assertError|assertEmptyMatch|assertHasError)\(" + STRING, code)
         simple = re.match(r"assertEquals\((\d), rule\.match\(.*?getAnalyzedSentence\(" + STRING, code)
-        if call:
+        counted = re.match(r"(?:check|assertMatches)\((\d), " + STRING, code)
+        counted_last = re.match(r"assertMatches\(" + STRING + r", (\d)", code)
+        replaced = re.match(r"(?:checkSimpleReplaceRule|assertMatch)\(" + STRING + ", ", code)
+        if counted:
+            yield counted[2].replace('\\"', '"'), counted[1] == "0"
+        elif counted_last:
+            yield counted_last[1].replace('\\"', '"'), counted_last[2] == "0"
+        elif replaced:
+            yield replaced[1].replace('\\"', '"'), False
+        elif call:
             yield call[2].replace('\\"', '"'), call[1] in ("assertGood", "assertCorrect", "assertEmptyMatch")
         elif listed:
             yield listed[1].replace('\\"', '"'), "WithCorrect" in method
@@ -52,17 +76,19 @@ def sentences(source):
 
 
 def check(rule, name):
-    lang = rule.split("_")[0].lower()
+    language = rule.split("_")[0].lower()
+    language = {"english": "en", "german": "de", "old": "de"}.get(language, language)
+    is_rule = lambda other: other.startswith(rule[:-1]) if rule.endswith("*") else other == rule
     # texts of several lines would be several sentences for the checker
-    cases = {re.sub(r"\\u([0-9a-fA-F]{4})", lambda code: chr(int(code[1], 16)), text): is_good for text, is_good in sentences(test_file(lang, name).read_text(encoding="utf-8"))
+    cases = {re.sub(r"\\u([0-9a-fA-F]{4})", lambda code: chr(int(code[1], 16)), text): is_good for text, is_good in sentences(test_file(language, name).read_text(encoding="utf-8"))
              if "\\n" not in text}
     output = subprocess.run(
-        [tools / "check_server", tools / f"{lang}_tokenizer.bin", tools / f"{lang}_rules.bin", lang],
+        [tools / "check_server", tools / f"{language}_tokenizer.bin", tools / f"{language}_rules.bin", language],
         input="".join(sentence + "\n" for sentence in cases),
         capture_output=True, text=True, check=True,
     ).stdout
     hits = {result["text"]: result["hits"] for result in map(json.loads, output.splitlines())}
-    found = {sentence for sentence in cases if any(hit[0] == rule for hit in hits.get(sentence, []))}
+    found = {sentence for sentence in cases if any(is_rule(hit[0]) for hit in hits.get(sentence, []))}
     # another rule can win if both match the same words
     by_other = {sentence for sentence in cases if hits.get(sentence)} - found
     good = {sentence for sentence, is_good in cases.items() if is_good}
@@ -72,7 +98,7 @@ def check(rule, name):
     if only_rule:
         for title, failures in (("NOT FOUND", bad - found - by_other), ("FALSE ALARM", good & found)):
             for sentence in sorted(failures)[:failure_count]:
-                lines.append(f"  {title}: {sentence}  {[hit[3] for hit in hits.get(sentence, []) if hit[0] == rule]}")
+                lines.append(f"  {title}: {sentence}  {[hit[3] for hit in hits.get(sentence, []) if is_rule(hit[0])]}")
     return lines
 
 

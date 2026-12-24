@@ -193,6 +193,9 @@ pub(crate) struct TaggerLangOptions {
     /// lookup (LT's `ArabicTagger.additionalTags`).
     #[serde(default)]
     pub arabic_stemming: bool,
+    /// Whether words like "goin'" have the tags of "going" (`EnglishTagger`)
+    #[serde(default)]
+    pub adds_final_g: bool,
 }
 
 impl Default for TaggerLangOptions {
@@ -201,6 +204,7 @@ impl Default for TaggerLangOptions {
             use_compound_split_heuristic: false,
             always_add_lower_tags: false,
             arabic_stemming: false,
+            adds_final_g: false,
             extra_tags: Vec::new(),
             retain_last: false,
         }
@@ -558,6 +562,13 @@ impl Tagger {
             prefix: None,
             skip_verbs: false,
         };
+
+        if self.lang_options.adds_final_g && tags.tag_iter.len() == 0 && word.to_lowercase().ends_with("in'") {
+            let without_apostrophe = &word[..word.len() - 1];
+            let is_uppercase = !word.chars().any(char::is_lowercase);
+            let full_word = format!("{}{}", without_apostrophe, if is_uppercase { "G" } else { "g" });
+            tags.tag_iter = self.get_strict_tags(&full_word, if add_lower { AddLower::Always } else { AddLower::IfEmpty });
+        }
 
         // compound splitting heuristic, seems to work reasonably well
         if use_compound_split_heuristic && tags.tag_iter.len() == 0 {

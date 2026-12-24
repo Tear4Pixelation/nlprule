@@ -510,8 +510,11 @@ fn parse_match(m: structure::Match, engine: &Engine, info: &mut BuildInfo) -> Re
         .parse::<usize>()
         .expect("no must be parsable as usize.");
 
+    // the tag is always a regex if there is a fixed lemma, see `setLemmaString` of LanguageTool
+    let has_lemma = m.content.as_ref().map_or(false, |lemma| !lemma.to_string().is_empty());
     let postag = if let Some(postag) = m.postag {
-        match m.postag_regex.as_deref() {
+        let is_regex = if has_lemma { Some("yes") } else { m.postag_regex.as_deref() };
+        match is_regex {
             Some("yes") => Some(PosTagSelector::Regex {
                 regex: Regex::from_java_regex(&postag, true, true)?,
                 raw: postag.clone(),

@@ -1609,18 +1609,15 @@ mod date {
 
         let (cur_year, cur_month, _) = now();
         if cur_month == 1 && month != 12 && year + 1 == cur_year {
-            let mut message = ctx
-                .message
-                .replace("{year}", &year.to_string())
-                .replace("{realYear}", &cur_year.to_string());
-            if ymd {
-                let real_date = format!("{}-{}-{}", year + 1, month_str, day_str);
-                message = message.replace("{realDate}", &real_date);
-            }
+            let real_date = format!("{}-{}-{}", cur_year, month_str, day_str);
+            let insert = |text: &str| {
+                let text = text.replace("{year}", &year.to_string()).replace("{realYear}", &cur_year.to_string());
+                if ymd { text.replace("{realDate}", &real_date) } else { text }
+            };
             Some(JavaOutcome {
                 span: ctx.span.clone(),
-                replacements,
-                message: Some(message),
+                replacements: replacements.iter().map(|text| insert(text)).collect(),
+                message: Some(insert(&ctx.message)),
             })
         } else {
             None

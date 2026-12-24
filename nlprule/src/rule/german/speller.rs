@@ -256,6 +256,10 @@ impl<'a, 's> Speller<'a, 's> {
             .any(|(position, _)| speller.is_known(&word[..position]) && self.is_known(&word[position + 1..]))
     }
 
+    pub(super) fn is_similar_to_compound_part(&self, word: &str) -> bool {
+        super::streets::variants(word).any(|variant| self.resources.speller.compound_flags(&variant) != 0)
+    }
+
     /// Whether the word can be the first part of a compound.
     pub(super) fn is_start(&self, word: &str) -> bool {
         self.resources.speller.compound_flags(&word.to_lowercase()) & START != 0 || self.is_known(word)
@@ -323,7 +327,10 @@ impl<'a, 's> Speller<'a, 's> {
                 return true;
             }
         }
-        self.is_compound_of_listed(word) || self.is_adjective_compound(word) || self.is_elative(word)
+        self.is_compound_of_listed(word)
+            || self.is_adjective_compound(word)
+            || self.is_elative(word)
+            || !self.is_known(word) && super::streets::is_street(self, words, index)
     }
 
     /// "Stil- und Grammatikprüfung"

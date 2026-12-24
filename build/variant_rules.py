@@ -2,7 +2,7 @@
 
 They are compiled together with grammar.xml, and the rules of one variant are chosen when they are loaded.
 
-variant_rules.py <LanguageTool dir> <build dirs>
+variant_rules.py <LanguageTool dir> <build dirs> [languages]
 """
 
 import sys
@@ -10,7 +10,13 @@ from pathlib import Path
 
 import lxml.etree as ET
 
-VARIANTS = {"pt": ["pt-PT", "pt-BR"]}
+# language -> code of the variant -> directory of its rules
+VARIANTS = {
+    "pt": {"pt-PT": "pt-PT", "pt-BR": "pt-BR"},
+    "de": {"de-DE": "de-DE-AT"},
+    "en": {"en-US": "en-US"},
+    "nl": {"nl-NL": "nl-NL"},
+}
 
 
 class EntityResolver(ET.Resolver):
@@ -26,13 +32,13 @@ class EntityResolver(ET.Resolver):
 
 def main():
     lt_dir, build_dirs = Path(sys.argv[1]), Path(sys.argv[2])
-    for language, variants in VARIANTS.items():
+    for language in sys.argv[3:] or VARIANTS:
         parser = ET.XMLParser(resolve_entities=True, load_dtd=True, no_network=True, huge_tree=True)
         parser.resolvers.add(EntityResolver(lt_dir / "org/languagetool/resource" / language / "entities"))
-        for variant in variants:
+        for variant, source in VARIANTS[language].items():
             directory = build_dirs / language / "variants" / variant
             directory.mkdir(parents=True, exist_ok=True)
-            for path in (lt_dir / "org/languagetool/rules" / language / variant).glob("*.xml"):
+            for path in (lt_dir / "org/languagetool/rules" / language / source).glob("*.xml"):
                 with open(directory / path.name, "wb") as file:
                     ET.parse(str(path), parser).write_c14n(file)
 

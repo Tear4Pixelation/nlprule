@@ -75,6 +75,12 @@ LANGUAGES = {
         "prohibited": ["pt/prohibit.txt", "pt/hunspell/prohibit_custom.txt"],
         "tags": ("N", "_Latin_"),
     },
+    "en": {
+        "dictionaries": [("MORFOLOGIK_RULE_EN_US", "en/hunspell/en_US")],
+        **default_files("en"),
+        "tags": ("NN", "JJ"),
+        "has_phrases": False,
+    },
     "it": {"dictionaries": [("MORFOLOGIK_RULE_IT_IT", "it/hunspell/it_IT")], **default_files("it")},
     "ro": {"dictionaries": [("MORFOLOGIK_RULE_RO_RO", "ro/hunspell/ro_RO")], **default_files("ro")},
     "ast": {"dictionaries": [("MORFOLOGIK_RULE_AST", "ast/hunspell/ast_ES")], **default_files("ast")},
@@ -98,6 +104,7 @@ LANGUAGES["sr"].update(
 # words with the flag NOSUGGEST in `MorfologikRussianSpellerRule`
 LANGUAGES["ru"]["not_suggested"] = ["блоггер", "дрочим", "анальный", "орочем"]
 LANGUAGES["es"]["words"].append("es/multiwords.txt")
+LANGUAGES["en"]["words"] += ["en/multiwords.txt", "en/hunspell/spelling_en-US.txt"]
 
 
 class Resources:
@@ -237,7 +244,7 @@ def make_spelling(lt_dir, resources, build_dir, code):
     for name in settings["words"]:
         for line in resources.lines(name):
             form, *tag = [part.strip() for part in re.split("[\t;]", line)]
-            if code in ("es", "ca", "pt") and tag:
+            if code in ("es", "ca", "pt", "en") and tag:
                 if tag[0].startswith(settings["tags"]) and not (code == "ca" and form in CATALAN_EXCEPTIONS):
                     plain.add(form)
             elif not (code == "ca" and form in CATALAN_EXCEPTIONS):
@@ -301,8 +308,25 @@ def make_spelling(lt_dir, resources, build_dir, code):
         data["not_suggested"] = sorted(set(resources.lines("pt/do_not_suggest.txt")))
         data["abbreviations"] = sorted(set(resources.lines("pt/abbreviations.txt")))
         data["dialects"] = [sorted(dialect.items()) for dialect in dialects]
+    if code == "en":
+        pairs = [line.split(";") for line in resources.lines("en/en-US-GB.txt")]
+        data["dialects"] = [sorted({british.lower(): american for american, british in pairs}.items())]
+        corrections = english_corrections(lt_dir, build_dir)
+        data["not_suggested"] = [word[1:] for word, _ in corrections if word.startswith("-")]
+        data["corrections"] = [entry for entry in corrections if not entry[0].startswith("-")]
     (filters / "spelling.json").write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
     return f"{code}: {count} words, {len(data['prohibited'])} prohibited"
+
+
+def english_corrections(lt_dir, build_dir):
+    """The corrections in the code of `AbstractEnglishSpellerRule`, see `EnglishCorrections.java`"""
+    program = Path(__file__).parent / "EnglishCorrections.java"
+    classpath = f"{lt_dir}/languagetool.jar:{lt_dir}:{lt_dir}/libs/*"
+    with tempfile.TemporaryDirectory(dir=build_dir) as work_dir:
+        path = Path(work_dir) / "corrections.txt"
+        subprocess.run(["java", "-cp", classpath, program, path], check=True)
+        lines = [line.split("\t", 1) for line in path.read_text(encoding="utf-8").splitlines()]
+    return sorted((line[0], line[1] if len(line) > 1 else "") for line in lines)
 
 
 def with_variant(words, variant):

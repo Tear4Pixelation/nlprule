@@ -64,6 +64,9 @@ pub(crate) struct Spelling {
     prefixes: Vec<String>,
     /// For each variant, words of the others with the word which is used instead
     dialects: Vec<Dictionary>,
+    /// Corrections of words, separated by tabs. The first character of the word is "=" if there are no other ones, "+"
+    /// if they are before the other ones, and "~" if this is also so for other casings of the word
+    corrections: Dictionary,
 }
 
 /// `spelling.json` in the build directory
@@ -84,6 +87,8 @@ struct Source {
     prefixes: Vec<String>,
     #[serde(default)]
     dialects: Vec<Vec<(String, String)>>,
+    #[serde(default)]
+    corrections: Vec<(String, String)>,
 }
 
 #[cfg(feature = "compile")]
@@ -101,7 +106,7 @@ impl Spelling {
             });
             Some((word, values.collect::<Option<Vec<_>>>()?))
         });
-        let dialect = |pairs: Vec<(String, String)>| {
+        let texts = |pairs: Vec<(String, String)>| {
             Dictionary::new(pairs.into_iter().map(|(wrong, correct)| (wrong, correct.into_bytes())))
         };
         Ok(Spelling {
@@ -115,7 +120,8 @@ impl Spelling {
             not_suggested: set(source.not_suggested),
             abbreviations: set(source.abbreviations),
             prefixes: source.prefixes,
-            dialects: source.dialects.into_iter().map(dialect).collect(),
+            dialects: source.dialects.into_iter().map(texts).collect(),
+            corrections: texts(source.corrections),
         })
     }
 }
@@ -198,10 +204,14 @@ impl Spelling {
         let lower = word.to_lowercase();
         let is_other_casing = !is_mixed_case(word)
             && (self.contains(&lower) || (is_all_uppercase(word) && self.contains(&capitalize(&lower))));
-        !is_other_casing
+        // `setCheckCompound`
+        let is_compound = self.language == "en"
+            && word.contains('-')
+            && word.split('-').all(|part| part.is_empty() || !self.is_misspelled(part));
+        !is_other_casing && !is_compound
     }
 
-    fn is_prohibited(&self, word: &str) -> bool {
+    pub(crate) fn is_prohibited(&self, word: &str) -> bool {
         self.prohibited.contains_key(word)
     }
 
@@ -214,7 +224,8 @@ impl Spelling {
     fn can_ignore(&self, word: &str) -> bool {
         let has_other_script = matches!(self.language.as_str(), "be" | "el" | "ru" | "uk");
         let has_letter = word.chars().any(|char| is_latin(char) || (has_other_script && char.is_alphabetic()));
-        if word.chars().count() > MAX_WORD_LENGTH || !has_letter {
+        let is_short = self.language == "en" && word.chars().count() <= 1;
+        if is_short || word.chars().count() > MAX_WORD_LENGTH || !has_letter {
             return true;
         }
         match word.strip_suffix('.') {
@@ -294,6 +305,10 @@ impl Spelling {
 
     /// `calcSpellerSuggestions`
     fn suggest(&self, word: &str, tagger: &Tagger) -> Vec<String> {
+        let only = self.curated('=', word);
+        if !only.is_empty() {
+            return only;
+        }
         let length = word.chars().count();
         let mut found = self.weighted(word, 1);
         let only_casing_differs =
@@ -305,7 +320,21 @@ impl Spelling {
             }
         }
 
-        let first = self.first_replacements(word, tagger).into_iter().map(Replacement::new);
+        let hyphenated = if found.is_empty() { self.with_corrected_part(word) } else { Vec::new() };
+        // "Michael s" to "Michael's"
+        for index in 0..found.len() {
+            let name = found[index].word.strip_suffix(" s").map(String::from);
+            let is_name = |name: &String| tagger.get_tags(name).any(|reading| reading.pos().as_str() == "NNP");
+            if let Some(name) = name.filter(|name| self.language == "en" && name.len() > 1 && is_name(name)) {
+                let weight = found[index].weight;
+                found.remove(index);
+                found.insert(0, Candidate { word: name.clone(), weight });
+                found.insert(0, Candidate { word: format!("{}'s", name), weight });
+                break;
+            }
+        }
+
+        let first = hyphenated.into_iter().chain(self.first_replacements(word, tagger)).map(Replacement::new);
         let found = found.into_iter().map(|candidate| Replacement {
             text: candidate.word,
             weight: Some(candidate.weight),
@@ -393,7 +422,12 @@ impl Spelling {
         tagger: &Tagger,
         synthesizer: Option<&Synthesizer>,
     ) -> Option<Match> {
+        // the reading of a token has another apostrophe than its text, see `EnglishTagger`
         let word = tokens[i].word().as_str();
+        let has_typographic_apostrophe = self.language == "en" && word.chars().count() > 1 && word.contains('’');
+        if has_typographic_apostrophe && !self.is_misspelled(&word.replace('’', "'")) {
+            return None;
+        }
         if !self.is_misspelled(word) && !self.is_prohibited(word) {
             if self.needs_tag() {
                 return Some(Match {
@@ -411,10 +445,10 @@ impl Spelling {
             return None;
         }
         let found = self.find_correction(tokens, i, matches, tagger);
-        if self.language == "pt" {
-            self.adapt_portuguese(found, &tokens[i], tagger, synthesizer)
-        } else {
-            Some(found)
+        match self.language.as_str() {
+            "pt" => self.adapt_portuguese(found, &tokens[i], tagger, synthesizer),
+            "en" => Some(self.adapt_english(found, word, synthesizer)),
+            _ => Some(found),
         }
     }
 
