@@ -217,6 +217,9 @@ impl Rules {
         let is_used = |rule_variant: Option<u8>| rule_variant.map_or(true, |other| other as usize == variant);
         self.rules.retain(|rule| is_used(rule.variant));
         self.regex_rules.retain(|rule| is_used(rule.variant));
+        if let Some(spelling) = &mut self.filter_data.spelling {
+            spelling.set_variant(variant);
+        }
         let variant_code = self.variants.get(variant);
         self.replace_rules.retain(|rule| rule.settings.variant.is_none() || rule.settings.variant.as_ref() == variant_code);
         self.index = Default::default();
@@ -355,11 +358,13 @@ impl Rules {
         // wins in clean_overlapping, so the casing rule replaces the speller
         // only when it is longer, and a pattern rule replaces both - as on
         // the LT server
-        let mut out = crate::builtins::morfologik_spelling(
+        let spelling = self.filter_data.spelling.as_ref();
+        let mut out = spelling.map_or(Vec::new(), |spelling| spelling.apply(sentence, self.synth.as_deref()));
+        out.extend(crate::builtins::morfologik_spelling(
             sentence,
             self.builtin_lang.as_deref(),
             self.filter_data.speller.as_ref(),
-        );
+        ));
         out.extend(crate::builtins::uppercase_sentence_start(
             sentence,
             self.builtin_lang.as_deref(),
