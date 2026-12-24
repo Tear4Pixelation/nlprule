@@ -624,12 +624,28 @@ pub fn now() -> (i32, u32, u32) {
     if let Some(date) = anchor {
         return *date;
     }
-    let secs = std::time::SystemTime::now()
+    if let Some(date) = *TODAY.lock().unwrap() {
+        return date;
+    }
+    // there is no clock in WebAssembly
+    let time = if cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
+        std::time::UNIX_EPOCH
+    } else {
+        std::time::SystemTime::now()
+    };
+    let secs = time
         .duration_since(std::time::UNIX_EPOCH)
         .map(|x| x.as_secs() as i64)
         .unwrap_or(0);
     let days = secs.div_euclid(86400);
     civil_from_days(days)
+}
+
+static TODAY: std::sync::Mutex<Option<(i32, u32, u32)>> = std::sync::Mutex::new(None);
+
+/// Sets the current date for the rules which need it, instead of the one of the system.
+pub fn set_today(year: i32, month: u32, day: u32) {
+    *TODAY.lock().unwrap() = Some((year, month, day));
 }
 
 /// Whether the test date anchor is active (LT's `TestHackHelper.isJUnitTest`).

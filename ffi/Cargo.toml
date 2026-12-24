@@ -1,0 +1,21 @@
+[package]
+name = "nlprule-ffi"
+version = "0.1.0"
+edition = "2018"
+license = "LGPL-2.1-or-later"
+description = "A C interface of nlprule, for WebAssembly and other languages."
+publish = false
+
+[lib]
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+nlprule = { path = "../nlprule", default-features = false }
+serde_json = "1"
+
+[features]
+default = ["regex-onig"]
+# faster, but needs a C compiler
+regex-onig = ["nlprule/regex-onig"]
+# only Rust, for WebAssembly
+regex-fancy = ["nlprule/regex-fancy"]

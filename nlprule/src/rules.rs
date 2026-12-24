@@ -349,6 +349,7 @@ impl Rules {
     /// (`scripts/coverage_audit.py`): every pattern rule with its source and
     /// enabled flag, the rule-level `<regexp>` rules, and the builtin ids
     /// applicable for this language.
+    #[cfg(any(feature = "compile", feature = "bin"))]
     pub fn dump_rules(&self) -> serde_json::Value {
         let pattern: Vec<serde_json::Value> = self
             .rules

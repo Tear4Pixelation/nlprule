@@ -83,6 +83,7 @@ pub mod tokenizer;
 pub mod types;
 pub(crate) mod utils;
 
+pub use rule::filter_java::set_today;
 pub use rules::Rules;
 pub use tokenizer::Tokenizer;
 

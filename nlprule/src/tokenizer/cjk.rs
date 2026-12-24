@@ -102,6 +102,7 @@ static JIEBA_HANLP: Lazy<jieba_rs::Jieba> = Lazy::new(|| {
     jieba
 });
 
+#[cfg(feature = "zh")]
 fn jieba_ranges(text: &str, offset: usize) -> Vec<(usize, usize)> {
     use jieba_rs::Jieba;
 
@@ -289,7 +290,10 @@ fn tag_jieba(_text: &str) -> Vec<(String, &'static str)> {
 /// declared in the tagger's `extra_tags` at compile time.
 pub(crate) fn segmenter_tags(segmenter: CjkSegmenter) -> Vec<&'static str> {
     match segmenter {
+        #[cfg(feature = "ja")]
         CjkSegmenter::Lindera => IPADIC_POS.to_vec(),
+        #[cfg(not(feature = "ja"))]
+        CjkSegmenter::Lindera => Vec::new(),
         CjkSegmenter::Jieba => vec![
             "n", "t", "s", "f", "v", "vd", "vn", "a", "ad", "an", "b", "d", "m", "q", "r", "p",
             "c", "u", "xc", "w", "unk", "eng", "x", "j", "i", "l", "zg", "g", "o", "y", "h", "k",

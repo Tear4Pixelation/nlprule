@@ -150,9 +150,10 @@ impl Regex {
 
 #[cfg(feature = "regex-fancy")]
 mod regex_impl_fancy {
-    pub use fancy_regex::{Captures, Match};
+    pub use fancy_regex::Match;
+    pub type Captures<'t> = fancy_regex::Captures<'t, str>;
     use std::error::Error;
-    pub struct Matches<'r, 't>(fancy_regex::Matches<'r, 't>);
+    pub struct Matches<'r, 't>(fancy_regex::Matches<'r, 't, str>);
 
     impl<'r, 't> Iterator for Matches<'r, 't> {
         type Item = Match<'t>;
@@ -166,7 +167,7 @@ mod regex_impl_fancy {
         }
     }
 
-    pub struct CaptureMatches<'r, 't>(fancy_regex::CaptureMatches<'r, 't>);
+    pub struct CaptureMatches<'r, 't>(fancy_regex::CaptureMatches<'r, 't, str>);
 
     impl<'r, 't> Iterator for CaptureMatches<'r, 't> {
         type Item = Captures<'t>;
@@ -187,14 +188,17 @@ mod regex_impl_fancy {
 
     impl Regex {
         pub fn new(regex_str: &str) -> Result<Self, Box<dyn Error + Send + Sync + 'static>> {
-            Ok(Regex {
-                regex: fancy_regex::Regex::new(regex_str)?,
-            })
+            // the flag is at the end for Oniguruma
+            let regex = match regex_str.strip_suffix("(?i)") {
+                Some(regex_str) => fancy_regex::Regex::new(&format!("(?i){}", regex_str)),
+                None => fancy_regex::Regex::new(regex_str),
+            };
+            Ok(Regex { regex: regex? })
         }
 
         pub fn is_match(&self, text: &str) -> bool {
-            // errors are treated as non-matches
-            self.regex.is_match(text).unwrap_or(false)
+            // the whole text has to match, as with Oniguruma
+            self.find_at(text, 0) == Some((0, text.len()))
         }
 
         pub fn find_at(&self, text: &str, position: usize) -> Option<(usize, usize)> {
