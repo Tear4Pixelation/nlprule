@@ -155,6 +155,14 @@ impl Synthesizer {
     }
 
     fn synthesize_regex_base(&self, lemma: &str, pos_regex: &Regex) -> Vec<String> {
+        let mut results = self.forms_by_tag(lemma, pos_regex);
+        results.sort();
+        results.dedup();
+        results
+    }
+
+    /// The forms in the order of their tags, the same one can occur several times.
+    pub(crate) fn forms_by_tag(&self, lemma: &str, pos_regex: &Regex) -> Vec<String> {
         let mut results = Vec::new();
 
         // the forms of a tag are next to each other
@@ -181,9 +189,6 @@ impl Synthesizer {
                 results.retain(|x| !forms.contains(x));
             }
         }
-
-        results.sort();
-        results.dedup();
         results
     }
 
@@ -224,11 +229,14 @@ mod build {
     /// * `synth.dump`: lines of `lemma|POS<TAB>form`, **sorted by key**
     /// * manual lists: lines of `form<TAB>lemma<TAB>POS`
     ///
+    /// Only the forms with the tags for which `is_needed` is true are added.
+    ///
     /// Missing files are simply skipped.
     pub(crate) fn from_dumps(
         synth_dump: &std::path::Path,
         manual: &[std::path::PathBuf],
         kind: SynthesizerKind,
+        is_needed: impl Fn(&str) -> bool,
     ) -> Synthesizer {
         use rayon::prelude::*;
         use std::convert::TryFrom;
@@ -247,6 +255,9 @@ mod build {
                 .collect();
             // the forms of a lemma have to keep their order
             lines.par_sort_by(|(lemma, _, _), (other_lemma, _, _)| lemma.cmp(other_lemma));
+
+            let mut needed: HashMap<&str, bool> = HashMap::new();
+            lines.retain(|(_, _, tag)| *needed.entry(*tag).or_insert_with(|| is_needed(tag)));
 
             let mut tag_ids: HashMap<&str, u16> = HashMap::new();
             let mut entries = Vec::with_capacity(lines.len());

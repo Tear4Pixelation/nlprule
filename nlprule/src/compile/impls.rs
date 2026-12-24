@@ -17,6 +17,7 @@ use crate::{
             composition::{GraphId, Matcher, PosMatcher, TextMatcher},
             Engine,
         },
+        grammar::{PosTagSelector, SynthesizerPart},
         id::Category,
         DisambiguationRule, Rule,
     },
@@ -310,6 +311,39 @@ fn variants(grammar_path: &Path) -> Vec<String> {
 }
 
 impl Rules {
+    /// Whether the corrections of the rules can have forms with a tag, see `PosTagSelector::target_pos_tag`
+    pub(in crate::compile) fn synthesized_tags(&self, tagger: &Tagger) -> impl Fn(&str) -> bool {
+        let mut exact = HashSet::new();
+        let mut patterns = HashSet::new();
+        let suggesters = self.rules.iter().flat_map(|rule| rule.suggesters.iter().chain(Some(&rule.message)));
+        for part in suggesters.flat_map(|suggester| &suggester.parts) {
+            let selector = match part {
+                SynthesizerPart::Match(part) => part.postag.as_ref(),
+                SynthesizerPart::Text(_) => None,
+            };
+            match selector {
+                Some(PosTagSelector::Exact(tag)) => {
+                    exact.insert(tag.clone());
+                }
+                Some(PosTagSelector::Regex { regex, raw, replace }) => {
+                    let tags = tagger.tag_store().iter().map(|(tag, _)| tag).filter(|tag| regex.is_match(tag));
+                    patterns.extend(tags.map(|tag| match replace {
+                        Some(replace) => regex.replace_all(tag, replace),
+                        None => tag.clone(),
+                    }));
+                    patterns.insert(raw.clone());
+                }
+                None => {}
+            }
+        }
+        let patterns: Vec<_> = patterns
+            .into_iter()
+            .map(|pattern| Regex::new(format!("^(?:{})$", pattern)))
+            .filter(|regex| regex.try_compile().is_ok())
+            .collect();
+        move |tag| exact.contains(tag) || patterns.iter().any(|pattern| pattern.is_match(tag))
+    }
+
     pub(in crate::compile) fn from_xml<P: AsRef<Path>>(
         path: P,
         build_info: &mut BuildInfo,

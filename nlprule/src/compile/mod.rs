@@ -170,6 +170,10 @@ pub fn compile(
         paths.do_not_synthesize_path.clone(),
     ];
 
+    // in these languages only the corrections of the grammar rules need other forms of a word, so the dictionary is
+    // created after them
+    let only_needed_forms = matches!(lang_code.trim(), "be" | "el" | "lt" | "ru" | "sk" | "sl" | "sr");
+
     info!("Creating tagger and morphological synthesizer.");
     let (tagger, synthesizer) = rayon::join(
         || {
@@ -183,7 +187,10 @@ pub fn compile(
                 &rule_tags,
             )
         },
-        || crate::rule::synthesizer::from_dumps(&paths.synth_dump_path, &manual_synth_paths, synth_kind),
+        || {
+            let is_needed = |_: &str| !only_needed_forms;
+            crate::rule::synthesizer::from_dumps(&paths.synth_dump_path, &manual_synth_paths, synth_kind, is_needed)
+        },
     );
     let (mut tagger, words) = tagger?;
     if lang_code.trim() == "uk" {
@@ -227,6 +234,12 @@ pub fn compile(
     build_info.set_lang(lang_code.clone());
     info!("Creating grammar rules.");
     let mut rules = Rules::from_xml(&paths.grammar_path, &mut build_info, rules_lang_options, filter_data);
+    if only_needed_forms {
+        let is_needed = rules.synthesized_tags(build_info.tagger());
+        let synthesizer =
+            crate::rule::synthesizer::from_dumps(&paths.synth_dump_path, &manual_synth_paths, synth_kind, is_needed);
+        rules.synth = Some(Arc::new(synthesizer)).filter(|synthesizer| !synthesizer.is_empty());
+    }
     if lang_code.trim() == "de" {
         rules.read_exceptions(&paths.java_rules_path, &mut build_info);
         let word_lists = paths.java_rules_path.with_file_name("java_lists.txt");
