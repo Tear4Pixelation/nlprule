@@ -880,17 +880,18 @@ fn parse_features(
     info: &mut BuildInfo,
 ) -> Vec<Vec<PosFilter>> {
     let mut filters = Vec::new();
-    let mut parse_feature = |id: &str| -> Vec<PosFilter> {
+    let mut parse_feature = |feature: &structure::Feature| -> Vec<PosFilter> {
         let unification = unifications
             .as_ref()
             .unwrap()
             .iter()
-            .find(|x| x.feature == id)
+            .find(|x| x.feature == feature.id)
             .unwrap();
 
         unification
             .equivalences
             .iter()
+            .filter(|equiv| feature.types.is_empty() || feature.types.iter().any(|kind| kind.id == equiv.kind))
             .map(|equiv| {
                 match &equiv.token.postag {
                     // `<token/>` (sr): the equivalence applies to any token
@@ -907,11 +908,11 @@ fn parse_features(
 
     for part in &pattern.parts {
         match part {
-            structure::PatternPart::Feature(feature) => filters.push(parse_feature(&feature.id)),
+            structure::PatternPart::Feature(feature) => filters.push(parse_feature(feature)),
             structure::PatternPart::Marker(marker) => {
                 for token_combination in &marker.tokens {
                     if let structure::TokenCombination::Feature(feature) = token_combination {
-                        filters.push(parse_feature(&feature.id));
+                        filters.push(parse_feature(feature));
                     }
                 }
             }
