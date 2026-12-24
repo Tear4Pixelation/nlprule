@@ -232,6 +232,7 @@ pub fn compile(
         let word_lists = paths.java_rules_path.with_file_name("java_lists.txt");
         rules.read_word_lists(&fs::read_to_string(word_lists)?);
     }
+    rules.lists = crate::rule::lists::read_lists(lang_code.trim(), &paths.java_data_path)?;
     if !keep_examples {
         rules.remove_examples();
         tokenizer.remove_examples();

@@ -55,6 +55,8 @@ pub struct Rules {
     /// Exceptions of the rules which are implemented in code
     pub(crate) exceptions: crate::rule::Exceptions,
     pub(crate) word_lists: crate::rule::WordLists,
+    /// Lists of wrong words and phrases, see [crate::rule::lists]
+    pub(crate) lists: crate::rule::lists::Lists,
     /// Built when it is needed first
     #[serde(skip)]
     pub(crate) index: once_cell::sync::OnceCell<crate::rule::index::RuleIndex>,
@@ -362,7 +364,7 @@ impl Rules {
             sentence,
             self.builtin_lang.as_deref(),
         ));
-        out.extend(crate::builtins::french_whitespace(
+        out.extend(crate::rule::text::apply(
             sentence,
             self.builtin_lang.as_deref(),
         ));
@@ -385,15 +387,16 @@ impl Rules {
                 },
             ));
         }
-        out.extend(crate::builtins::ru_verb_conjugation(
+        if self.builtin_lang.as_deref() == Some("ru") {
+            out.extend(crate::rule::russian::verb_conjugation(sentence));
+        }
+        out.extend(crate::rule::lists::apply(
             sentence,
             self.builtin_lang.as_deref(),
+            &self.lists,
+            self.filter_data.speller.as_ref(),
         ));
         out.extend(crate::builtins::br_topo(
-            sentence,
-            self.builtin_lang.as_deref(),
-        ));
-        out.extend(crate::builtins::ru_compounds(
             sentence,
             self.builtin_lang.as_deref(),
         ));
@@ -593,8 +596,10 @@ impl Rules {
         // end of the text or before the next sentence — is flagged from
         // the second space on. Sentence text excludes trailing whitespace
         // (tokenizer.rs contract), so this pass runs at text level.
+        let language = self.builtin_lang.as_deref();
+        let has_text_rules = crate::rule::text::is_supported(language);
         let mut ws_text: Vec<Suggestion> = Vec::new();
-        for (i, sentence) in sentences.iter().enumerate() {
+        for (i, sentence) in sentences.iter().enumerate().filter(|_| !has_text_rules) {
             // token-based boundaries: the sentence slice may include
             // trailing whitespace itself (tokenizer contract is undefined)
             let last_tok_end = sentence
@@ -692,6 +697,14 @@ impl Rules {
         }
 
         suggestions.extend(ws_text);
+        if has_text_rules {
+            let matches = crate::rule::text::apply_to_text(&sentences, language);
+            if !matches.is_empty() {
+                suggestions.splice(0..0, matches);
+                suggestions.sort_by_key(|suggestion| suggestion.span().char().start);
+                suggestions = clean_overlapping(suggestions, language);
+            }
+        }
         suggestions
     }
 
@@ -775,6 +788,7 @@ where
             regex_rules: Vec::new(),
             exceptions: Default::default(),
             word_lists: Default::default(),
+            lists: Default::default(),
             index: Default::default(),
         }
     }

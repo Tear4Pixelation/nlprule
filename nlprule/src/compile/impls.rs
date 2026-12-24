@@ -54,6 +54,7 @@ impl Tagger {
         let removed: HashSet<&str> = removed_texts
             .iter()
             .flat_map(|text| text.lines())
+            .map(|line| line.trim())
             .filter(|line| !line.starts_with('#'))
             .collect();
 
@@ -430,6 +431,7 @@ impl Rules {
             regex_rules,
             exceptions: Default::default(),
             word_lists: Default::default(),
+            lists: Default::default(),
             index: Default::default(),
         }
     }

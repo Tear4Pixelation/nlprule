@@ -369,7 +369,7 @@ const NO_REPEAT_LANGS: &[&str] = &["ast", "crh", "da", "ja", "km", "ta", "tl", "
 /// case-pair exceptions.
 pub(crate) fn word_repeat(sentence: &Sentence, lang: Option<&str>) -> Vec<Suggestion> {
     let lang = match lang {
-        Some(l) if !NO_REPEAT_LANGS.contains(&l) => l,
+        Some(l) if !NO_REPEAT_LANGS.contains(&l) && !crate::rule::text::is_supported(lang) => l,
         _ => return Vec::new(),
     };
     let tokens: Vec<_> = sentence.iter().collect();
@@ -423,7 +423,11 @@ pub(crate) fn builtin_ids(
     if lang == Some("km") {
         out.push("KM_SPACE_BEFORE_CONJUNCTION".to_string());
     }
-    out.push(repeat_rule_id(lang).to_string());
+    if crate::rule::text::is_supported(lang) {
+        out.extend(crate::rule::text::ids(lang).into_iter().map(String::from));
+    } else {
+        out.push(repeat_rule_id(lang).to_string());
+    }
     for id in text_family_ids(lang) {
         out.push(id.to_string());
     }
@@ -480,17 +484,14 @@ pub(crate) fn text_family_ids(lang: Option<&str>) -> Vec<&'static str> {
         out.push("DE_SUBJECT_VERB_AGREEMENT");
     }
     if lang == "ru" {
-        out.push("RU_COMPOUNDS");
         out.push("RU_VERB_CONJUGATION");
     }
+    out.extend(crate::rule::lists::lists_of(lang).iter().map(|(id, _, _)| *id));
     if lang == "br" {
         out.push("BR_TOPO");
     }
     if lang == "es" {
         out.push("ES_QUESTION_MARK");
-    }
-    if lang == "fr" {
-        out.push("FRENCH_WHITESPACE");
     }
     out
 }
@@ -661,6 +662,35 @@ fn is_camel_case(word: &str) -> bool {
 }
 
 
+/// `isCamelCase` of Morfologik: also "Нью-Йорк"
+fn is_morfologik_camel_case(word: &str) -> bool {
+    let mut chars = word.chars();
+    let starts_uppercase = chars.next().map_or(false, char::is_uppercase);
+    let has_lowercase_second = chars.next().map_or(true, char::is_lowercase);
+    starts_uppercase && has_lowercase_second && word.chars().skip(1).any(char::is_uppercase)
+}
+
+/// What the spellers of Russian and Ukrainian ignore, `ignoreToken` of their classes
+fn spelling_ignored_slavic(sentence: &Sentence, index: usize, lang: &str) -> bool {
+    let tokens = sentence.tokens();
+    let word = tokens[index].word().as_str();
+    match lang {
+        "ru" => !word
+            .chars()
+            .all(|char| matches!(char, 'а'..='я' | 'А'..='Я' | 'ё' | 'Ё' | 'ѐ' | 'ѝ' | 'ʼ' | '-' | '\u{300}' | '\u{301}')),
+        "uk" => {
+            let is_letter = |char: char| {
+                matches!(char, 'а'..='я' | 'А'..='Я' | 'і' | 'ї' | 'є' | 'ґ' | 'І' | 'Ї' | 'Є' | 'Ґ')
+            };
+            let is_initial = word.chars().count() == 1
+                && word.chars().all(char::is_uppercase)
+                && tokens.get(index + 1).map_or(false, |next| next.word().as_str() == ".");
+            !word.chars().any(is_letter) || is_initial
+        }
+        _ => false,
+    }
+}
+
 fn is_latin(c: char) -> bool {
     // approximate Java's \p{script=latin}
     let cp = c as u32;
@@ -710,7 +740,9 @@ pub(crate) fn morfologik_spelling(
 
     // es/ca/fr/pt call setIgnoreTaggedWords(): words the tagger knows are
     // never spelling errors
-    let ignore_tagged = matches!(lang, "es" | "ca" | "fr" | "pt");
+    let ignore_tagged = matches!(lang, "es" | "ca" | "fr" | "pt" | "uk");
+    // the words of these languages are split exactly like in LanguageTool
+    let is_slavic = matches!(lang, "be" | "el" | "lt" | "ru" | "sk" | "sl" | "sr" | "uk");
 
     for (idx, token) in tokens.iter().enumerate() {
         let word = token.word().as_str();
@@ -758,23 +790,16 @@ pub(crate) fn morfologik_spelling(
             }
             continue;
         }
+        if is_slavic && spelling_ignored_slavic(sentence, idx, lang) {
+            continue;
+        }
         if spelling_ignored(word, &config)
             // fragments of hyphenated splits and single characters (our
             // tokenizer splits where LT's does not)
-            || word.chars().count() < 2
-            || word.starts_with('-')
-            || word.ends_with('-')
+            || !is_slavic
+                && (word.chars().count() < 2 || word.starts_with('-') || word.ends_with('-'))
         {
             continue;
-        }
-        // ru: LT's speller accepts hyphenated forms whose joined form is a
-        // dictionary word (по-немногу -> понемногу), so RU_COMPOUNDS can
-        // flag them instead
-        if lang == "ru" && word.contains('-') {
-            let joined: String = word.chars().filter(|c| *c != '-').collect();
-            if !joined.is_empty() && speller.is_known(&joined) {
-                continue;
-            }
         }
         // English speller: words containing a dot (domain-like
         // "wordpress.com") are ignored, and hyphenated words are checked
@@ -811,7 +836,8 @@ pub(crate) fn morfologik_spelling(
         };
         let word = word.as_str();
         let prohibited = speller.is_prohibited(word);
-        if speller.is_known(word) && !prohibited {
+        // Ukrainian words without a tag are wrong
+        if speller.is_known(word) && !prohibited && lang != "uk" {
             continue;
         }
         // GermanSpellerRule accepts unknown words that decompose into
@@ -824,10 +850,12 @@ pub(crate) fn morfologik_spelling(
             continue;
         }
         // default options of Morfologik's `Speller`, which the dictionaries for nl and pt disable
-        if !prohibited
-            && !matches!(lang, "nl" | "pt")
-            && (is_all_uppercase(word) || is_camel_case(word))
-        {
+        let is_ignored_case = match lang {
+            "nl" | "pt" | "uk" => false,
+            _ if is_slavic => is_all_uppercase(word) || is_morfologik_camel_case(word),
+            _ => is_all_uppercase(word) || is_camel_case(word),
+        };
+        if !prohibited && is_ignored_case {
             continue;
         }
         // Esperanto hunspell is fully generative (any stem + ending is a
@@ -934,75 +962,6 @@ pub(crate) fn es_question_mark(sentence: &Sentence, lang: Option<&str>) -> Vec<S
     )]
 }
 
-/// LT `RussianVerbConjugationRule` (id `RU_VERB_CONJUGATION`):
-/// pronoun + present-tense verb with mismatched person ("Он работаю").
-/// Span covers pronoun+verb like LT's. Bounded: verb endings map to a
-/// clear person class (-у/-ю 1sg, -ешь/-ёшь 2sg, -ет/-ёт 3sg, -ем/-ём 1pl,
-/// -ете/-ёте 2pl, -ут/-ют/-ат/-ят 3pl); other endings (past, infinitive,
-/// imperative) are skipped.
-pub(crate) fn ru_verb_conjugation(sentence: &Sentence, lang: Option<&str>) -> Vec<Suggestion> {
-    if lang != Some("ru") {
-        return Vec::new();
-    }
-    let tokens: Vec<_> = sentence.iter().collect();
-    let pronoun_person = |w: &str| -> Option<usize> {
-        match w.to_lowercase().as_str() {
-            "я" => Some(0),
-            "ты" => Some(1),
-            "он" | "она" | "оно" => Some(2),
-            "мы" => Some(3),
-            "вы" => Some(4),
-            "они" => Some(5),
-            _ => None,
-        }
-    };
-    let verb_person = |w: &str| -> Option<usize> {
-        let lw = w.to_lowercase();
-        if lw.len() < 5 {
-            return None;
-        }
-        // descartar infinitivos y pretéritos
-        if lw.ends_with("ться") || lw.ends_with("сть") || lw.ends_with("ти") || lw.ends_with("л") || lw.ends_with("ла") || lw.ends_with("ло") || lw.ends_with("ли") {
-            return None;
-        }
-        if lw.ends_with("ешь") || lw.ends_with("ёшь") {
-            Some(1)
-        } else if lw.ends_with("ет") || lw.ends_with("ёт") {
-            Some(2)
-        } else if lw.ends_with("ем") || lw.ends_with("ём") {
-            Some(3)
-        } else if lw.ends_with("ете") || lw.ends_with("ёте") {
-            Some(4)
-        } else if lw.ends_with("ут") || lw.ends_with("ют") || lw.ends_with("ат") || lw.ends_with("ят") {
-            Some(5)
-        } else if lw.ends_with("у") || lw.ends_with("ю") {
-            Some(0)
-        } else {
-            None
-        }
-    };
-    let mut out = Vec::new();
-    for pair in tokens.windows(2) {
-        let (pron, verb) = (pair[0].word().as_str(), pair[1].word().as_str());
-        let (pp, vp) = match (pronoun_person(pron), verb_person(verb)) {
-            (Some(p), Some(v)) => (p, v),
-            _ => continue,
-        };
-        if pp == vp {
-            continue;
-        }
-        let s = pair[0].span().start();
-        let e = pair[1].span().end();
-        out.push(Suggestion::new(
-            "RU_VERB_CONJUGATION".to_string(),
-            "Verb conjugation does not match the pronoun.".to_string(),
-            Span::new(s.byte..e.byte, s.char..e.char),
-            Vec::new(),
-        ));
-    }
-    out
-}
-
 /// LT `TopoReplaceRule` (id `BR_TOPO`, br): French place names mapped to
 /// their Breton spellings (rules/br/topo.txt, `French=Breton` lines).
 pub(crate) fn br_topo(sentence: &Sentence, lang: Option<&str>) -> Vec<Suggestion> {
@@ -1038,74 +997,6 @@ pub(crate) fn br_topo(sentence: &Sentence, lang: Option<&str>) -> Vec<Suggestion
                 "Brezhoneg: anv-lec'h brezhonek.".to_string(),
                 Span::new(s.byte..e.byte, s.char..e.char),
                 vec![brz.clone()],
-            ));
-        }
-    }
-    out
-}
-
-/// LT `RussianCompoundRule` (id `RU_COMPOUNDS`, resource
-/// ru/compounds.txt): entries marked `+` are words that must be written
-/// joined — the hyphenated form ("по-немногу") gets flagged with the
-/// joined form ("понемногу") as the suggestion.
-pub(crate) fn ru_compounds(sentence: &Sentence, lang: Option<&str>) -> Vec<Suggestion> {
-    if lang != Some("ru") {
-        return Vec::new();
-    }
-    let map = static_ref!(
-        std::collections::HashMap<String, String> = {
-            let mut m = std::collections::HashMap::new();
-            for line in include_str!("builtin_data/ru/compounds.txt").lines() {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with('#') || !line.ends_with('+') {
-                    continue;
-                }
-                let hyphenated = line.trim_end_matches('+');
-                if hyphenated.contains('-') {
-                    m.insert(
-                        hyphenated.to_string(),
-                        hyphenated.chars().filter(|c| *c != '-').collect(),
-                    );
-                }
-            }
-            m
-        }
-    );
-    let tokens: Vec<_> = sentence.iter().collect();
-    let mut out = Vec::new();
-    for token in &tokens {
-        let word = token.word().as_str();
-        // case-sensitive lookup with sentence-start capitalization fallback
-        let sugg = match map.get(word) {
-            Some(s) => Some(s.clone()),
-            None => {
-                // capitalize the lookup key if the token starts a sentence
-                let mut chars = word.chars();
-                match chars.next() {
-                    Some(first) if first.is_uppercase() => {
-                        let lower: String =
-                            first.to_lowercase().collect::<Vec<_>>().into_iter().chain(chars).collect();
-                        map.get(&lower).map(|s| {
-                            let mut out = String::new();
-                            if let Some(c) = s.chars().next() {
-                                out.extend(c.to_uppercase());
-                                out.push_str(&s[c.len_utf8()..]);
-                            }
-                            out
-                        })
-                    }
-                    _ => None,
-                }
-            }
-        };
-        if let Some(joined) = sugg {
-            let start = token.span().start();
-            let end = token.span().end();
-            out.push(Suggestion::new(
-                "RU_COMPOUNDS".to_string(),
-                "Escribir sin guion.".to_string(),
-                Span::new(start.byte..end.byte, start.char..end.char),
-                vec![joined],
             ));
         }
     }
@@ -1170,73 +1061,6 @@ pub(crate) fn arabic_diacritics(sentence: &Sentence, lang: Option<&str>) -> Vec<
             }
         }
         i += 1;
-    }
-    out
-}
-
-/// LT `FrenchQuestionWhitespaceRule` family (id `FRENCH_WHITESPACE`):
-/// French punctuation !, ?, ;, : must be preceded by a (narrow)
-/// non-breaking space. Fires when there is NO space at all; the
-/// suggestion inserts U+202F before !/?/; and U+00A0 before `:`.
-pub(crate) fn french_whitespace(sentence: &Sentence, lang: Option<&str>) -> Vec<Suggestion> {
-    if lang != Some("fr") {
-        return Vec::new();
-    }
-    let tokens: Vec<_> = sentence.iter().collect();
-    let mut out = Vec::new();
-    for i in 1..tokens.len() {
-        let punct = tokens[i].word().as_str();
-        let space = match punct {
-            "!" | "?" | ";" => '\u{202f}',
-            ":" | "\u{bb}" => '\u{a0}',
-            _ => continue,
-        };
-        // only fire when the punctuation is glued to the previous word
-        let bs_prev_end = tokens[i - 1].span().end().byte;
-        let bs_start = tokens[i].span().start().byte;
-        if bs_start != bs_prev_end {
-            continue;
-        }
-        let prev_word = tokens[i - 1].word().as_str();
-        // sentence-start punctuation and numbers ("10:30") are excluded
-        if prev_word.is_empty()
-            || prev_word.chars().any(|c| c.is_ascii_digit())
-            || punct == ":" && prev_word.chars().all(|c| !c.is_alphabetic())
-        {
-            continue;
-        }
-        let start = tokens[i - 1].span().start();
-        let end = tokens[i].span().end();
-        let replacement = format!("{}{}{}", prev_word, space, punct);
-        out.push(Suggestion::new(
-            "FRENCH_WHITESPACE".to_string(),
-            "Espace insécable devant la ponctuation.".to_string(),
-            Span::new(start.byte..end.byte, start.char..end.char),
-            vec![replacement],
-        ));
-    }
-    // opening guillemet « glued to the following word: insert U+00A0 after
-    for i in 0..tokens.len().saturating_sub(1) {
-        if tokens[i].word().as_str() != "\u{ab}" {
-            continue;
-        }
-        let glued = tokens[i + 1].span().start().byte == tokens[i].span().end().byte;
-        if !glued {
-            continue;
-        }
-        let next_word = tokens[i + 1].word().as_str();
-        if next_word.is_empty() || next_word.chars().any(|c| c.is_ascii_digit()) {
-            continue;
-        }
-        let start = tokens[i].span().start();
-        let end = tokens[i + 1].span().end();
-        let replacement = format!("\u{ab}\u{a0}{}", next_word);
-        out.push(Suggestion::new(
-            "FRENCH_WHITESPACE".to_string(),
-            "Espace insécable après le guillemet.".to_string(),
-            Span::new(start.byte..end.byte, start.char..end.char),
-            vec![replacement],
-        ));
     }
     out
 }
@@ -1385,6 +1209,9 @@ struct TextCfg {
 }
 
 fn text_cfg(lang: &str) -> Option<TextCfg> {
+    if crate::rule::text::is_supported(Some(lang)) {
+        return None;
+    }
     let generic_unp = |brackets: bool, quotes: bool| UnpairedCfg {
         brackets,
         quotes,
