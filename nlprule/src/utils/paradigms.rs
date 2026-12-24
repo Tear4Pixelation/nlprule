@@ -67,8 +67,9 @@ impl From<Data> for Paradigms {
                 });
             }
         }
-        let mut sorted_stems: Vec<u32> = (0..stems.len() as u32).collect();
-        sorted_stems.sort_by_key(|index| data.word_at(stems[*index as usize].start));
+        let mut sorted_stems: Vec<(&str, u32)> = (0..).zip(&stems).map(|(i, stem)| (data.word_at(stem.start), i)).collect();
+        sorted_stems.sort_unstable();
+        let sorted_stems = sorted_stems.into_iter().map(|(_, index)| index).collect();
         Paradigms { data, stems, sorted_stems }
     }
 }
