@@ -1296,7 +1296,7 @@ fn expand_phrases(raw_xml: &str) -> String {
                 }
                 out.push_str(&format!("</{}>", local));
             }
-            Ok(xml::reader::XmlEvent::Characters(c)) => {
+            Ok(xml::reader::XmlEvent::Characters(c)) | Ok(xml::reader::XmlEvent::Whitespace(c)) => {
                 if skip_depth > 0 {
                     continue;
                 }
