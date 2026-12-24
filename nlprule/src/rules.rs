@@ -1,5 +1,6 @@
 //! Sets of grammatical error correction rules.
 
+use crate::rule::priorities::Priorities;
 use crate::types::*;
 use crate::utils::{codec, parallelism::MaybeParallelRefIterator};
 use crate::{rule::id::Selector, rule::MatchSentence, rule::Rule, tokenizer::Tokenizer, Error};
@@ -61,16 +62,28 @@ pub struct Rules {
     pub(crate) word_lists: crate::rule::WordLists,
     /// Rules which consist of a word list
     pub(crate) tables: Vec<crate::rule::tables::TableRule>,
+    /// Decide which of two overlapping matches is kept
+    pub(crate) priorities: Priorities,
     /// Built when it is needed first
     #[serde(skip)]
     pub(crate) index: once_cell::sync::OnceCell<crate::rule::index::RuleIndex>,
 }
 
 
-/// Port of `CleanOverlappingFilter.filter` (LT 6.5). Priorities are all
-/// treated as equal (no language overrides priority in the languages we
-/// build; the `picky` tag only matters at picky level).
-fn clean_overlapping(suggestions: Vec<Suggestion>, lang: Option<&str>) -> Vec<Suggestion> {
+/// Port of `SameRuleGroupFilter.filter`: keeps the first one of overlapping matches of the same rule group.
+fn keep_first_of_group(suggestions: &mut Vec<Suggestion>) {
+    let rule_id = |suggestion: &Suggestion| {
+        let source = suggestion.source();
+        source.split('/').nth(1).unwrap_or(source).to_string()
+    };
+    suggestions.dedup_by(|next, kept| {
+        let (next_span, kept_span) = (next.span().char(), kept.span().char());
+        kept_span.start <= next_span.end && kept_span.end >= next_span.start && rule_id(next) == rule_id(kept)
+    });
+}
+
+/// Port of `CleanOverlappingFilter.filter` (the `picky` tag only matters at picky level).
+fn clean_overlapping(suggestions: Vec<Suggestion>, lang: Option<&str>, priorities: &Priorities) -> Vec<Suggestion> {
     let mut clean = Vec::new();
     let mut iter = suggestions.into_iter();
     let mut prev = match iter.next() {
@@ -135,7 +148,7 @@ fn clean_overlapping(suggestions: Vec<Suggestion>, lang: Option<&str>) -> Vec<Su
 
         // overlapping: CleanOverlappingFilter semantics — language priority
         let priority_of = |sugg: &Suggestion| -> isize {
-            crate::rule::priorities::priority_for_id(lang, sugg.source()) as isize
+            priorities.of(lang, sugg.source()) as isize
         };
         let mut cur_priority = priority_of(&rule_match);
         let mut prev_priority = priority_of(&prev);
@@ -599,12 +612,13 @@ impl Rules {
         // order (LT appends the text-level built-ins after the sentence
         // rules, so with an exactly equal span the later rule - or the
         // built-in - wins, e.g. nl keeps IETS_KLEINS over GEURIGS_GURIGS).
-        let suggestions: Vec<_> = output
+        let mut suggestions: Vec<_> = output
             .into_iter()
             .map(|(_, suggestion)| suggestion)
             .collect();
 
-        clean_overlapping(suggestions, self.builtin_lang.as_deref())
+        keep_first_of_group(&mut suggestions);
+        clean_overlapping(suggestions, self.builtin_lang.as_deref(), &self.priorities)
     }
 
     /// Compute the suggestions for a text by checking all rules.
@@ -755,7 +769,7 @@ impl Rules {
             if !matches.is_empty() {
                 suggestions.splice(0..0, matches);
                 suggestions.sort_by_key(|suggestion| suggestion.span().char().start);
-                suggestions = clean_overlapping(suggestions, language);
+                suggestions = clean_overlapping(suggestions, language, &self.priorities);
             }
         }
         suggestions
@@ -844,6 +858,7 @@ where
             exceptions: Default::default(),
             word_lists: Default::default(),
             tables: Default::default(),
+            priorities: Default::default(),
             index: Default::default(),
         }
     }

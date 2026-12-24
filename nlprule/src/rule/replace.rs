@@ -257,7 +257,7 @@ impl ReplaceRule {
         has_mark(token, "_immunized")
             || has_mark(token, "_ignore_spelling")
             || self.is_exception(token)
-            || self.settings.ignores_tagged && !token.word().tags().is_empty()
+            || self.settings.ignores_tagged && crate::rule::spelling::is_tagged(token)
     }
 
     /// `AbstractSimpleReplaceRule`, no language with this rule synthesizes the replacements

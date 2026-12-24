@@ -19,6 +19,7 @@ use crate::{
         },
         grammar::{PosTagSelector, SynthesizerPart},
         id::Category,
+        post_filter::PostFilter,
         DisambiguationRule, Rule,
     },
     rules::{Rules, RulesLangOptions},
@@ -113,7 +114,8 @@ impl Tagger {
         let mut lines = Tagger::parse_lines(&texts, &Tagger::read_files(remove_paths)?, splits_tags);
         // some exported dictionaries contain inflection-only rows with
         // an empty surface form (e.g. crh); LT's loader ignores them
-        lines.retain(|(word, _, _)| !word.is_empty());
+        // the tags with "0" of the Catalan dictionary are only for the Valencian variant
+        lines.retain(|(word, _, tag)| !word.is_empty() && !(tag.starts_with('0') && tag.len() > 1));
         // the readings of a word have to keep their order
         lines.par_sort_by(|(word, _, _), (other_word, _, _)| word.cmp(other_word));
 
@@ -374,8 +376,9 @@ impl Rules {
             regex_rules = Vec::new();
         }
         let mut errors: HashMap<String, usize> = HashMap::new();
+        let mut incomplete_rules: HashSet<String> = HashSet::new();
 
-        let rules: Vec<_> = rules
+        let mut rules: Vec<Rule> = rules
             .into_iter()
             .filter_map(|(rule, variant, is_main_file)| match rule {
                 Ok((rule_structure, group, category)) => {
@@ -434,6 +437,7 @@ impl Rules {
                             }
                         }
                         Err(x) => {
+                            incomplete_rules.insert(rid_for_errors.clone());
                             *errors.entry(format!("[Rule:{}] {}", rid_for_errors, x)).or_insert(0) += 1;
                             None
                         }
@@ -445,6 +449,16 @@ impl Rules {
                 }
             })
             .collect();
+
+        // Whether these rules match is not known if a part of the others is missing
+        rules.retain(|rule| match &rule.post_filter {
+            Some(PostFilter::SuppressIfAny { rule_ids }) => !rule_ids.iter().any(|id| incomplete_rules.contains(id)),
+            _ => true,
+        });
+
+        // regex rules in a group with pattern rules are read with those, unless one of them could not be
+        let ids: HashSet<String> = rules.iter().map(|rule| rule.id.to_string()).collect();
+        regex_rules.retain(|rule| !ids.contains(&rule.source) || incomplete_rules.contains(&rule.source));
 
         if !errors.is_empty() {
             let mut errors: Vec<(String, usize)> = errors.into_iter().collect();
@@ -470,6 +484,7 @@ impl Rules {
             exceptions: Default::default(),
             word_lists: Default::default(),
             tables: Default::default(),
+            priorities: Default::default(),
             index: Default::default(),
         }
     }

@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
 
+pub(crate) mod catalan;
 pub(crate) mod compound;
 pub mod filter_data;
 pub mod filter_java;

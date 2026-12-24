@@ -4,6 +4,7 @@
 //!
 //! The words and settings are written by `build/spelling.py`. Languages without them use the older speller in `builtins`.
 
+mod hunspell;
 mod languages;
 mod search;
 
@@ -14,6 +15,7 @@ use crate::{
     types::*,
     utils::{dictionary::Dictionary, regex::Regex},
 };
+use hunspell::Hunspell;
 use once_cell::sync::Lazy;
 use search::{Candidate, Options};
 use serde::{Deserialize, Serialize};
@@ -41,6 +43,9 @@ const IGNORED: u8 = 0x80;
 struct VariantSettings {
     id: String,
     options: Options,
+    /// For the dictionaries of Hunspell, whose corrections are preferred to those of Morfologik
+    #[serde(default)]
+    hunspell: Option<Hunspell>,
 }
 
 /// The words of a language and which mistakes are likely
@@ -303,6 +308,26 @@ impl Spelling {
         result
     }
 
+    /// The corrections with one change if this is a dictionary of Hunspell, like `Hunspell::suggest`
+    fn hunspell_corrections(&self, word: &str) -> Vec<String> {
+        let hunspell = match &self.variants[self.variant].hunspell {
+            Some(hunspell) if word.chars().count() < MAX_LENGTH_FOR_SUGGESTIONS => hunspell,
+            _ => return Vec::new(),
+        };
+        let is_correct = |word: &str| self.contains(word) && !self.is_prohibited(word);
+        let found = hunspell.suggest(word, &self.words, is_correct).into_iter().map(|text| {
+            if is_all_uppercase(word) {
+                text.to_uppercase()
+            } else if word.starts_with(char::is_uppercase) {
+                uppercase_first_char(&text)
+            } else {
+                text
+            }
+        });
+        let mut seen = HashSet::new();
+        found.filter(|text| text != word && seen.insert(text.clone())).collect()
+    }
+
     /// `calcSpellerSuggestions`
     fn suggest(&self, word: &str, tagger: &Tagger) -> Vec<String> {
         let only = self.curated('=', word);
@@ -310,6 +335,10 @@ impl Spelling {
             return only;
         }
         let length = word.chars().count();
+        let corrections = self.hunspell_corrections(word);
+        if !corrections.is_empty() {
+            return corrections;
+        }
         let mut found = self.weighted(word, 1);
         let only_casing_differs =
             found.first().map_or(false, |candidate| candidate.word.to_lowercase() == word.to_lowercase());
@@ -462,6 +491,11 @@ impl Spelling {
             message: "Possible spelling mistake found.".to_string(),
             replacements: Vec::new(),
         };
+        // `HunspellRule` only looks at single words
+        if self.variants[self.variant].hunspell.is_some() {
+            found.replacements = self.suggest(word, tagger);
+            return found;
+        }
         let mut before = String::new();
         let mut after = String::new();
 
@@ -605,7 +639,7 @@ fn capitalize(word: &str) -> String {
 }
 
 /// Whether the tagger knows the word
-fn is_tagged(token: &Token) -> bool {
+pub(crate) fn is_tagged(token: &Token) -> bool {
     token.word().tags().iter().any(|reading| {
         let pos = reading.pos();
         !matches!(pos.as_str(), "" | "UNKNOWN" | "SENT_END")

@@ -270,6 +270,9 @@ pub fn compile(
         let words = paths.speller_wordlist_path.with_file_name("speller_words.txt");
         rules.read_word_lists(&fs::read_to_string(words)?);
     }
+    if let Ok(lines) = fs::read_to_string(paths.grammar_path.with_file_name("priorities.txt")) {
+        rules.priorities = crate::rule::priorities::Priorities::from_lines(&lines);
+    }
     let replace_rules_path = paths.grammar_path.with_file_name("replace_rules.json");
     if replace_rules_path.exists() {
         rules.replace_rules = crate::rule::replace::from_json(&fs::read_to_string(replace_rules_path)?)?;

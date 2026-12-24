@@ -100,6 +100,11 @@ pub enum JClass {
     RegularIrregularParticiple,
     ValidWord,
     RemoveUnknownCompounds,
+    /// ca `SynthesizeWithDAFilter`
+    SynthesizeWithArticle,
+    /// ca `SynthesizeWithAnyDeterminerFilter`
+    SynthesizeWithAnyDeterminer,
+    CheckTagsOfSuggestion,
     SuggestionsRemove,
     MakeContractions,
     NumberInWord,
@@ -284,7 +289,7 @@ impl<'a, 't> FilterCtx<'a, 't> {
 
     /// The tokens matched by the pattern (LT passes `Arrays.copyOfRange(
     /// tokens, firstMatchToken, lastMatchToken + 1)` to its filters).
-    fn matched_token_refs(&self) -> Vec<&Token<'_>> {
+    pub(crate) fn matched_token_refs(&self) -> Vec<&Token<'_>> {
         self.matched_tokens
             .iter()
             .map(|&i| self.sentence.index(i))
@@ -584,6 +589,9 @@ impl JClass {
             JClass::AdjectiveToExclamationAr => ar_adjective_to_exclamation(ctx, replacements),
             JClass::ArabicNumberPhrase => arabic_number_phrase(ctx, replacements),
             JClass::AdverbEn => adverb_filter_en(ctx, replacements),
+            JClass::SynthesizeWithArticle => crate::rule::catalan::synthesize_with_article(ctx),
+            JClass::SynthesizeWithAnyDeterminer => crate::rule::catalan::synthesize_with_determiner(ctx),
+            JClass::CheckTagsOfSuggestion => check_tags_of_suggestions(ctx, replacements),
             JClass::RemoveUnknownCompounds => {
                 let compound = format!(
                     "{}{}",
@@ -2312,6 +2320,7 @@ fn find_suggestions(ctx: &mut FilterCtx, variant: FindSuggVariant) -> Option<Jav
     }
 
     let mut replacements: Vec<String> = Vec::new();
+    let mut priority_count = 0;
     let mut replacements2: Vec<String> = Vec::new();
     let mut used_lemmas: Vec<String> = Vec::new();
 
@@ -2376,7 +2385,8 @@ fn find_suggestions(ctx: &mut FilterCtx, variant: FindSuggVariant) -> Option<Jav
                     })
                     .unwrap_or(false);
                 if has_priority {
-                    replacements.insert(0, replacement);
+                    replacements.insert(priority_count, replacement);
+                    priority_count += 1;
                 } else {
                     replacements.push(replacement);
                 }
@@ -2708,7 +2718,13 @@ fn advanced_synthesizer(
         new_lemma
     };
 
-    if let Some(replace) = &postag_replace {
+    if postag_replace.as_deref() == Some("keepPronoun") {
+        // pt: the pronoun of the verb which gives the lemma
+        let mut original_parts = original_postag.split(':').skip(1);
+        if let (Some(pronoun), None) = (original_parts.next(), original_parts.next()) {
+            desired_postag = format!("{}:{}", desired_postag.split(':').next().unwrap_or_default(), pronoun);
+        }
+    } else if let Some(replace) = &postag_replace {
         desired_postag = composite_postag(
             &lemma_re,
             &postag_re,
@@ -2835,6 +2851,24 @@ fn composite_postag(
 // ---------------------------------------------------------------------------
 // partial pos tag
 // ---------------------------------------------------------------------------
+
+/// Port of `CheckPostagsInSuggestionFilter`: keeps the suggestions whose words have the required tags.
+fn check_tags_of_suggestions(ctx: &FilterCtx, mut replacements: Vec<String>) -> Option<JavaOutcome> {
+    let required = ctx.args_get("PostagsList")?;
+    let required: Vec<Regex> = required.split(',').map(|tags| Regex::new(format!("^(?:{})$", tags))).collect();
+    replacements.retain(|replacement| {
+        let words: Vec<&str> = replacement.split_whitespace().collect();
+        words.len() == required.len()
+            && words.iter().zip(&required).all(|(word, tags)| {
+                let mut readings = ctx.tagger.get_tags_with_options(word, Some(false), Some(false));
+                readings.any(|reading| tags.is_match(reading.pos().as_str()))
+            })
+    });
+    if replacements.is_empty() {
+        return None;
+    }
+    keep(ctx, replacements)
+}
 
 fn partial_pos_tag(ctx: &mut FilterCtx, replacements: Vec<String>) -> Option<JavaOutcome> {
     let no: usize = ctx.arg("no")?.parse().ok()?;
