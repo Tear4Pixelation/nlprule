@@ -327,7 +327,7 @@ impl Rules {
                 Some(PosTagSelector::Exact(tag)) => {
                     exact.insert(tag.clone());
                 }
-                Some(PosTagSelector::Regex { regex, raw, replace }) => {
+                Some(PosTagSelector::Regex { regex, raw, replace, .. }) => {
                     let tags = tagger.tag_store().iter().map(|(tag, _)| tag).filter(|tag| regex.is_match(tag));
                     patterns.extend(tags.map(|tag| match replace {
                         Some(replace) => regex.replace_all(tag, replace),

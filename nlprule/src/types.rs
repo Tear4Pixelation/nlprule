@@ -378,23 +378,16 @@ impl<'t> IncompleteToken<'t> {
     pub fn into_token(self) -> Token<'t> {
         let mut word = self.word.clone();
 
-        word.tags.push(WordData::new(
-            self.word.text.clone(),
-            PosId::special(SpecialPos::None),
-        ));
-
+        // the word itself is only the lemma of words without readings
         if word.tags.iter().all(|x| x.pos.as_str().is_empty()) {
-            word.tags.push(WordData::new(
-                self.word.text.clone(),
-                PosId::special(SpecialPos::Unknown),
-            ));
+            for pos in [SpecialPos::None, SpecialPos::Unknown] {
+                word.tags.push(WordData::new(self.word.text.clone(), PosId::special(pos)));
+            }
         }
 
         if self.is_sentence_end {
-            word.tags.push(WordData::new(
-                self.word.text,
-                PosId::special(SpecialPos::SentEnd),
-            ));
+            let lemma = word.tags[0].lemma.clone();
+            word.tags.push(WordData::new(lemma, PosId::special(SpecialPos::SentEnd)));
         }
 
         Token {

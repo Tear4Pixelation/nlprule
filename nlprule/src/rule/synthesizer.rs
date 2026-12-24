@@ -11,7 +11,7 @@ use crate::utils::{
     regex::Regex,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Language-specific behavior of the synthesizer,
 /// mirroring overrides of `BaseSynthesizer` subclasses in LanguageTool.
@@ -25,6 +25,10 @@ pub enum SynthesizerKind {
     Catalan,
     /// EnglishSynthesizer: contractions are no forms.
     English,
+    /// PolishSynthesizer: the dictionary has negated forms only without their prefix "nie".
+    Polish,
+    /// FrenchSynthesizer: some forms of the dictionary are never used.
+    French,
 }
 
 impl Default for SynthesizerKind {
@@ -73,14 +77,6 @@ impl Synthesizer {
         self.forms.contains(lemma)
     }
 
-    /// Mirrors `EnglishSynthesizer.isException`.
-    fn remove_exceptions(&self, forms: &mut Vec<String>) {
-        if self.kind == SynthesizerKind::English {
-            const EXCEPTIONS: [&str; 7] = ["ne'er", "e'er", "o'er", "ol'", "ma'am", "n't", "informations"];
-            forms.retain(|form| !form.starts_with('\'') && !EXCEPTIONS.contains(&form.as_str()));
-        }
-    }
-
     /// All tags of the forms.
     pub(crate) fn tags(&self) -> &[String] {
         &self.tags
@@ -108,19 +104,65 @@ impl Synthesizer {
             results.retain(|x| !remove_forms.contains(x));
         }
 
-        self.remove_exceptions(&mut results);
+        results.retain(|form| !self.is_exception(form));
         results
     }
 
     /// Get all inflected forms of `lemma` where the POS tag matches `pos_regex`
     /// (compiled for a full match, mirroring Java's `Pattern.matches()`).
     /// Mirrors `BaseSynthesizer.synthesize(token, posTag, true)`.
-    /// The returned forms are deduplicated and sorted, like LanguageTool's TreeSet behavior.
+    /// The forms are in the order of their tags.
     pub fn synthesize_regex(&self, lemma: &str, pos_regex: &Regex) -> Vec<String> {
         if self.kind == SynthesizerKind::Catalan {
             return self.synthesize_regex_catalan(lemma, pos_regex);
         }
-        self.synthesize_regex_base(lemma, pos_regex)
+        self.forms_by_tag(lemma, pos_regex)
+    }
+
+    /// Like [Synthesizer::synthesize_regex], for a reading of a word with this tag. The target can have syntax which
+    /// is not valid (e.g. leftover references to groups), there are no forms then.
+    pub fn synthesize_reading(&self, lemma: &str, tag: &str, target: &str) -> Vec<String> {
+        let synthesize = |target: &str| {
+            let regex = Regex::new(format!("^(?:{})$", target));
+            if regex.try_compile().is_ok() {
+                self.synthesize_regex(lemma, &regex)
+            } else {
+                Vec::new()
+            }
+        };
+        if self.kind != SynthesizerKind::Polish {
+            return synthesize(target);
+        }
+
+        const NEGATION: &str = ":neg";
+        let target = target.replace('+', "|");
+        let has = |tag: &str, part: &str| tag.find(part).map_or(false, |index| index > 0);
+        let is_compared = has(&target, "com") || has(&target, "sup");
+        if !has(&target, NEGATION) && (!has(tag, NEGATION) || is_compared) {
+            return synthesize(&target);
+        }
+        let forms = synthesize(&target.replace(NEGATION, ":aff?"));
+        forms.into_iter().map(|form| format!("nie{}", form)).collect()
+    }
+
+    /// A number in words, `None` for languages without them, `getSpelledNumber`
+    pub fn spell_number(&self, number: &str) -> Option<String> {
+        match self.kind {
+            SynthesizerKind::French => spell_french(number.parse().ok()?),
+            SynthesizerKind::Catalan => Some(super::filter_java::spell_catalan(number, false)),
+            _ => None,
+        }
+    }
+
+    /// Whether a form of the dictionary must not be used, `isException` of the French synthesizer
+    fn is_exception(&self, form: &str) -> bool {
+        let is_correct = ["burkinabè", "koinè", "épistémè"].contains(&form.to_lowercase().as_str());
+        const NO_ENGLISH_FORMS: [&str; 7] = ["ne'er", "e'er", "o'er", "ol'", "ma'am", "n't", "informations"];
+        match self.kind {
+            SynthesizerKind::French => form.starts_with("qq") || form.ends_with('è') && !is_correct,
+            SynthesizerKind::English => form.starts_with('\'') || NO_ENGLISH_FORMS.contains(&form),
+            _ => false,
+        }
     }
 
     /// Mirrors `CatalanSynthesizer.synthesize(token, posTag, true)`: regional
@@ -151,7 +193,7 @@ impl Synthesizer {
             }
             results
         };
-        let results = self.synthesize_regex_base(verb_lemma, pos_regex);
+        let results = self.forms_by_tag(verb_lemma, pos_regex);
         if !results.is_empty() {
             return append(results);
         }
@@ -164,20 +206,13 @@ impl Synthesizer {
                 .unwrap_or(false)
         {
             let variant = format!("{}[0CXY12]", &pattern[..pattern.len() - 1]);
-            let results = self.synthesize_regex_base(verb_lemma, &Regex::new(variant));
+            let results = self.forms_by_tag(verb_lemma, &Regex::new(variant));
             return append(results);
         }
         append(results)
     }
 
-    fn synthesize_regex_base(&self, lemma: &str, pos_regex: &Regex) -> Vec<String> {
-        let mut results = self.forms_by_tag(lemma, pos_regex);
-        results.sort();
-        results.dedup();
-        results
-    }
-
-    /// The forms in the order of their tags, the same one can occur several times.
+    /// The forms in the order of their tags.
     pub(crate) fn forms_by_tag(&self, lemma: &str, pos_regex: &Regex) -> Vec<String> {
         let mut results = Vec::new();
 
@@ -206,7 +241,8 @@ impl Synthesizer {
             }
         }
 
-        self.remove_exceptions(&mut results);
+        let mut seen = HashSet::new();
+        results.retain(|form| !self.is_exception(form) && seen.insert(form.clone()));
         results
     }
 
@@ -227,11 +263,26 @@ impl Synthesizer {
         pos_tags[pos_tags.len() - 1].to_string()
     }
 
-    /// Mirrors `BaseSynthesizer.getPosTagCorrection` (and overrides e.g. in German).
+    /// Mirrors `BaseSynthesizer.getPosTagCorrection` and its override for Polish, where a part of the tag can have
+    /// several values ("nom.acc"), of which one is enough.
     pub fn pos_tag_correction(&self, pos_tag: String) -> String {
-        match self.kind {
-            _ => pos_tag,
+        if self.kind != SynthesizerKind::Polish {
+            return pos_tag;
         }
+        let is_lowercase = |char: Option<char>| char.map_or(false, |char| char.is_ascii_lowercase());
+        let has_values = |part: &str| {
+            part.match_indices('.').any(|(dot, _)| {
+                is_lowercase(part[..dot].chars().next_back()) && is_lowercase(part[dot + 1..].chars().next())
+            })
+        };
+        let parts = pos_tag.split(':').map(|part| {
+            if has_values(part) {
+                format!("(.*{}.*)", part.replace('.', ".*|.*"))
+            } else {
+                part.to_string()
+            }
+        });
+        parts.collect::<Vec<_>>().join(":")
     }
 
     pub fn is_empty(&self) -> bool {
@@ -379,4 +430,83 @@ mod tests {
             "VBZ".to_string()
         );
     }
+
+    #[test]
+    fn spells_french_numbers() {
+        for (number, words) in [
+            (0, "zéro"),
+            (21, "vingt et un"),
+            (71, "soixante et onze"),
+            (77, "soixante-dix-sept"),
+            (80, "quatre-vingts"),
+            (91, "quatre-vingt-onze"),
+            (100, "cent"),
+            (200, "deux cents"),
+            (850, "huit cent cinquante"),
+            (1100, "onze cents"),
+            (1980, "mille neuf cent quatre-vingts"),
+            (80_000, "quatre-vingt mille"),
+            (3_000_001, "trois millions un"),
+        ] {
+            assert_eq!(spell_french(number).as_deref(), Some(words));
+        }
+    }}
+
+/// The words of a French number, by the rules in `fr.sor`
+fn spell_french(number: u64) -> Option<String> {
+    const SMALL: [&str; 17] = [
+        "zéro", "un", "deux", "trois", "quatre", "cinq", "six", "sept", "huit", "neuf", "dix", "onze", "douze", "treize",
+        "quatorze", "quinze", "seize",
+    ];
+    const TENS: [&str; 7] = ["", "dix", "vingt", "trente", "quarante", "cinquante", "soixante"];
+    const GROUPS: [(u64, &str); 4] = [
+        (1_000_000_000_000, "billion"),
+        (1_000_000_000, "milliard"),
+        (1_000_000, "million"),
+        (1_000, "mille"),
+    ];
+
+    // `is_end`: nothing follows, "vingt" and "cent" only have a plural there
+    fn below_thousand(number: usize, is_end: bool) -> String {
+        match number {
+            0..=16 => SMALL[number].to_string(),
+            71 => "soixante et onze".to_string(),
+            80 => if is_end { "quatre-vingts" } else { "quatre-vingt" }.to_string(),
+            70..=79 => format!("soixante-{}", below_thousand(number - 60, is_end)),
+            81..=99 => format!("quatre-vingt-{}", below_thousand(number - 80, is_end)),
+            17..=69 => match number % 10 {
+                0 => TENS[number / 10].to_string(),
+                1 => format!("{} et un", TENS[number / 10]),
+                unit => format!("{}-{}", TENS[number / 10], SMALL[unit]),
+            },
+            _ => {
+                let (hundreds, rest) = (number / 100, number % 100);
+                let start = if hundreds == 1 { String::new() } else { format!("{} ", SMALL[hundreds]) };
+                match rest {
+                    0 => format!("{}cent{}", start, if hundreds > 1 && is_end { "s" } else { "" }),
+                    _ => format!("{}cent {}", start, below_thousand(rest, is_end)),
+                }
+            }
+        }
+    }
+
+    match number {
+        0..=999 => return Some(below_thousand(number as usize, true)),
+        1100 => return Some("onze cents".to_string()),
+        1101..=1199 => return Some(format!("onze cent {}", below_thousand(number as usize % 100, true))),
+        _ => {}
+    }
+    let (size, name) = GROUPS.iter().find(|(size, _)| *size <= number)?;
+    let (count, rest) = ((number / size) as usize, number % size);
+    let mut words = match (*name, count) {
+        (_, 1000..=usize::MAX) => return None,
+        ("mille", 1) => name.to_string(),
+        ("mille", _) => format!("{} {}", below_thousand(count, false), name),
+        (_, 1) => format!("un {}", name),
+        _ => format!("{} {}s", below_thousand(count, true), name),
+    };
+    if rest > 0 {
+        words = format!("{} {}", words, spell_french(rest)?);
+    }
+    Some(words)
 }

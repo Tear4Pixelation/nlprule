@@ -11,7 +11,7 @@ import sys
 import xml.etree.ElementTree as ElementTree
 from pathlib import Path
 
-CLASSES = {"es": "Spanish", "pt": "Portuguese", "ca": "Catalan", "gl": "Galician"}
+CLASSES = {"es": "Spanish", "pt": "Portuguese", "ca": "Catalan", "gl": "Galician", "fr": "French", "pl": "Polish"}
 PRIORITY_PATTERNS = [
     (r'id2prio\.put\("([^"]+)",\s*(-?\d+)\)', ""),
     (r'id\.equals\("([^"]+)"\)\)\s*\{\s*return (-?\d+);', ""),

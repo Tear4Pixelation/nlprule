@@ -167,6 +167,10 @@ impl Spelling {
         &self.variants[self.variant].id
     }
 
+    pub(crate) fn language(&self) -> &str {
+        &self.language
+    }
+
     fn options(&self) -> &Options {
         &self.variants[self.variant].options
     }
@@ -229,7 +233,7 @@ impl Spelling {
     fn can_ignore(&self, word: &str) -> bool {
         let has_other_script = matches!(self.language.as_str(), "be" | "el" | "ru" | "uk");
         let has_letter = word.chars().any(|char| is_latin(char) || (has_other_script && char.is_alphabetic()));
-        let is_short = self.language == "en" && word.chars().count() <= 1;
+        let is_short = matches!(self.language.as_str(), "en" | "ga") && word.chars().count() <= 1;
         if is_short || word.chars().count() > MAX_WORD_LENGTH || !has_letter {
             return true;
         }
@@ -294,10 +298,12 @@ impl Spelling {
         let mut seen = HashSet::new();
         for flags in [FREQUENCY, PLAIN] {
             let contains = |word: &str| self.value(word) & flags != 0;
-            let mut found: Vec<_> = similar.iter().filter(|candidate| contains(&candidate.word)).cloned().collect();
-            if !contains(word) {
-                found.extend(self.split(word, contains));
+            // there are no corrections for a correct word
+            if contains(word) {
+                continue;
             }
+            let mut found: Vec<_> = similar.iter().filter(|candidate| contains(&candidate.word)).cloned().collect();
+            found.extend(self.split(word, contains));
             for candidate in with_casing_of(word, found) {
                 if seen.insert(candidate.word.clone()) && candidate.word != word {
                     result.push(candidate);
@@ -420,8 +426,10 @@ impl Spelling {
                 || self.is_ignored_token(tokens, i)
                 || self.can_ignore(word);
             if !can_ignore {
-                let found = self.check_word(tokens, i, &mut matches, sentence.tagger(), synthesizer);
-                matches.extend(found);
+                for (offset, part) in self.parts(word) {
+                    let found = self.check_word(tokens, i, (offset, part), &mut matches, sentence.tagger(), synthesizer);
+                    matches.extend(found);
+                }
                 if is_first_word && i + 1 < tokens.len() {
                     if let Some(first) = matches.first_mut() {
                         capitalize_lowercase(&mut first.replacements);
@@ -447,15 +455,33 @@ impl Spelling {
         &self,
         tokens: &[Token],
         i: usize,
+        (offset, word): (usize, &str),
         matches: &mut Vec<Match>,
         tagger: &Tagger,
         synthesizer: Option<&Synthesizer>,
     ) -> Option<Match> {
         // the reading of a token has another apostrophe than its text, see `EnglishTagger`
-        let word = tokens[i].word().as_str();
         let has_typographic_apostrophe = self.language == "en" && word.chars().count() > 1 && word.contains('’');
         if has_typographic_apostrophe && !self.is_misspelled(&word.replace('’', "'")) {
             return None;
+        }
+        let text = tokens[i].word().as_str();
+        let (mut start, mut end) = (tokens[i].span().start(), tokens[i].span().end());
+        if word.len() < text.len() {
+            start.byte += offset;
+            start.char += text[..offset].chars().count();
+            end.byte = start.byte + word.len();
+            end.char = start.char + word.chars().count();
+        }
+        let found = Match {
+            start,
+            end,
+            is_dialect: false,
+            message: "Possible spelling mistake found.".to_string(),
+            replacements: Vec::new(),
+        };
+        if self.language == "pl" {
+            return self.check_polish_word(word, found, tagger);
         }
         if !self.is_misspelled(word) && !self.is_prohibited(word) {
             if self.needs_tag() {
@@ -470,10 +496,10 @@ impl Spelling {
             return None;
         }
         // this was already corrected together with the previous word
-        if matches.last().map_or(false, |last| last.end.byte > tokens[i].span().start().byte) {
+        if matches.last().map_or(false, |last| last.end.byte > start.byte) {
             return None;
         }
-        let found = self.find_correction(tokens, i, matches, tagger);
+        let found = self.find_correction(tokens, i, word, found, matches, tagger);
         match self.language.as_str() {
             "pt" => self.adapt_portuguese(found, &tokens[i], tagger, synthesizer),
             "en" => Some(self.adapt_english(found, word, synthesizer)),
@@ -482,15 +508,15 @@ impl Spelling {
     }
 
     /// `getRuleMatches` of `MorfologikSpellerRule`
-    fn find_correction(&self, tokens: &[Token], i: usize, matches: &mut Vec<Match>, tagger: &Tagger) -> Match {
-        let word = tokens[i].word().as_str();
-        let mut found = Match {
-            start: tokens[i].span().start(),
-            end: tokens[i].span().end(),
-            is_dialect: false,
-            message: "Possible spelling mistake found.".to_string(),
-            replacements: Vec::new(),
-        };
+    fn find_correction(
+        &self,
+        tokens: &[Token],
+        i: usize,
+        word: &str,
+        mut found: Match,
+        matches: &mut Vec<Match>,
+        tagger: &Tagger,
+    ) -> Match {
         // `HunspellRule` only looks at single words
         if self.variants[self.variant].hunspell.is_some() {
             found.replacements = self.suggest(word, tagger);

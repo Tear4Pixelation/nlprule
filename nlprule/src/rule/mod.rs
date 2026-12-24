@@ -34,7 +34,7 @@ pub(crate) mod tables;
 pub(crate) mod text;
 pub(crate) mod ukrainian;
 
-use engine::Engine;
+use engine::{Engine, ExceptionMode};
 
 /// Lists of words or phrases of the rules which are implemented in code, by name.
 pub(crate) type WordLists = std::collections::BTreeMap<String, std::collections::BTreeSet<String>>;
@@ -158,7 +158,7 @@ impl DisambiguationRule {
 
         let mut changes = Vec::new();
 
-        for graph in self.engine.get_matches(sentence, self.start, self.end) {
+        for graph in self.engine.get_matches(sentence, self.start, self.end, ExceptionMode::Overlap) {
             if let Some(unification) = &self.unification {
                 if !unification.keep(&graph, sentence) {
                     continue;
@@ -399,6 +399,9 @@ impl<'a, 't> Iterator for Suggestions<'a, 't> {
                 .iter()
                 .flat_map(|x| x.apply(sentence, &graph, start, end, synth))
                 .collect();
+            if rule.needs_correction && replacements.is_empty() {
+                return None;
+            }
 
             let mut start = if replacements
                 .iter()
@@ -517,24 +520,20 @@ impl<'a, 't> Iterator for Suggestions<'a, 't> {
                 .map(|x| utils::fix_nospace_chars(&x))
                 .collect();
 
-            if !replacements.is_empty() || rule.suggesters.is_empty() {
-                // rules without suggestion elements report an error without replacements
-                let message = filter_message.unwrap_or_else(|| {
-                    rule.message
-                        .apply(sentence, &graph, rule.start, rule.end, synth)
-                        .into_iter()
-                        .next()
-                        .unwrap_or_default()
-                });
-                Some(Suggestion::new(
-                    rule.id.to_string(),
-                    message,
-                    Span::from_positions(start, end),
-                    replacements,
-                ))
-            } else {
-                None
-            }
+            // like in LanguageTool, there can be an error without replacements
+            let message = filter_message.unwrap_or_else(|| {
+                rule.message
+                    .apply(sentence, &graph, rule.start, rule.end, synth)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default()
+            });
+            Some(Suggestion::new(
+                rule.id.to_string(),
+                message,
+                Span::from_positions(start, end),
+                replacements,
+            ))
         })
     }
 }
@@ -563,6 +562,8 @@ pub struct Rule {
     pub(crate) examples: Vec<Example>,
     pub(crate) suggesters: Vec<grammar::Synthesizer>,
     pub(crate) message: grammar::Synthesizer,
+    /// Whether there is only a match if there is a correction with known words
+    pub(crate) needs_correction: bool,
     pub(crate) start: GraphId,
     pub(crate) end: GraphId,
     pub(crate) url: Option<String>,
@@ -646,7 +647,7 @@ impl Rule {
         Suggestions {
             synth,
             filter_data,
-            matches: self.engine.get_matches(sentence, self.start, self.end),
+            matches: self.engine.get_matches(sentence, self.start, self.end, ExceptionMode::Immunize),
             rule: &self,
             sentence,
         }

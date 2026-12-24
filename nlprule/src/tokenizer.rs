@@ -14,6 +14,7 @@ use crate::{
 use fs_err::File;
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     io::{BufReader, Read, Write},
     ops::Range,
     path::Path,
@@ -23,11 +24,12 @@ use std::{
 pub mod ar_stem;
 pub mod chunk;
 pub mod cjk;
+pub(crate) mod french;
 pub mod multiword;
 pub mod tag;
 pub(crate) mod sentences;
 pub(crate) mod ukrainian;
-mod words;
+pub(crate) mod words;
 
 use chunk::Chunker;
 use multiword::MultiwordTagger;
@@ -337,14 +339,23 @@ impl Tokenizer {
                 // or not (only trailing whitespace is skipped)
                 let is_sentence_end = i == n_token_strs - 1;
 
-                let mut tags: Vec<_> = self
-                    .tagger
-                    .get_tags_with_options(
-                        &word_text,
-                        if is_sentence_start { Some(true) } else { None },
-                        None,
-                    )
-                    .collect();
+                let is_french = self.lang_options.language == "fr";
+                let apostrophe_chunk = if is_french { french::apostrophe_chunk(token_text) } else { None };
+                let word_text = match apostrophe_chunk {
+                    Some(_) => Cow::Owned(token_text.replace('’', "'")),
+                    None => word_text,
+                };
+                let mut tags: Vec<_> = if is_french {
+                    french::tags(&self.tagger, &word_text)
+                } else {
+                    self.tagger
+                        .get_tags_with_options(
+                            &word_text,
+                            if is_sentence_start { Some(true) } else { None },
+                            None,
+                        )
+                        .collect()
+                };
 
                 if self.cjk.is_some() && cjk::needs_segmentation(token_text) {
                     tags.extend(cjk::word_data(token_text, self.cjk.unwrap(), &self.tagger));
@@ -398,7 +409,7 @@ impl Tokenizer {
                     ),
                     is_sentence_end,
                     sentence[..byte_start].ends_with(char::is_whitespace),
-                    Vec::new(),
+                    apostrophe_chunk.into_iter().map(String::from).collect(),
                 )
             })
             .collect();

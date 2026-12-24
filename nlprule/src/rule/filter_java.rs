@@ -11,9 +11,10 @@ use crate::rule::filter_data::{
 };
 use crate::rule::synthesizer::Synthesizer;
 use crate::tokenizer::tag::Tagger;
-use crate::types::{Position, Span, Token};
+use crate::types::{Position, Span, Token, WordData};
 use crate::utils::regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 /// Which language's weekday/month tables a date filter uses.
@@ -325,7 +326,7 @@ impl JavaFilter {
 
 impl JClass {
     fn apply(&self, ctx: &mut FilterCtx) -> Option<JavaOutcome> {
-        let replacements = std::mem::take(&mut ctx.replacements);
+        let replacements = ctx.replacements.clone();
         match self {
             JClass::DateCheck {
                 lang,
@@ -505,13 +506,12 @@ impl JClass {
                 let decade: String = lata.chars().skip(2).collect();
                 let century: String = lata.chars().take(2).collect();
                 let cent: i32 = century.parse().ok()?;
-                let message = ctx
-                    .message
-                    .replace("{dekada}", &decade)
-                    .replace("{wiek}", &roman_number(cent + 1));
+                let century = roman_number(cent + 1);
+                let insert = |text: &str| text.replace("{dekada}", &decade).replace("{wiek}", &century);
+                let message = insert(&ctx.message);
                 Some(JavaOutcome {
                     span: ctx.span.clone(),
-                    replacements,
+                    replacements: replacements.iter().map(|text| insert(text)).collect(),
                     message: Some(message),
                 })
             }
@@ -2239,26 +2239,21 @@ fn suppress_misspelled(ctx: &mut FilterCtx, replacements: Vec<String>) -> Option
         .arg("suppressMatch")
         .map(|x| !x.eq_ignore_ascii_case("false"))
         .unwrap_or(true);
-    let suppress_postag = ctx.arg("SuppressPostag");
+    let suppressed_tags = ctx.arg("SuppressPostag").map(|regex| Regex::new(regex.to_string()));
+    let wanted_tags = ctx.arg("FilterPostag").map(|regex| Regex::new(regex.to_string()));
 
-    let mut new_replacements = Vec::new();
-    for replacement in &replacements {
-        if !is_misspelled_word(ctx, replacement) {
-            match &suppress_postag {
-                Some(regex) => {
-                    let re = Regex::new(regex.clone());
-                    let matches = ctx
-                        .tagger
-                        .get_tags_with_options(replacement, Some(false), Some(false))
-                        .any(|data| matches_full(&re, data.pos().as_str()));
-                    if !matches {
-                        new_replacements.push(replacement.clone());
-                    }
-                }
-                None => new_replacements.push(replacement.clone()),
-            }
-        }
-    }
+    let has_tag = |replacement: &str, regex: &Regex| {
+        let mut readings = ctx.tagger.get_tags_with_options(replacement, Some(false), Some(false));
+        readings.any(|data| matches_full(regex, data.pos().as_str()))
+    };
+    let new_replacements = replacements
+        .into_iter()
+        .filter(|replacement| {
+            !is_misspelled_word(ctx, replacement)
+                && !suppressed_tags.as_ref().map_or(false, |regex| has_tag(replacement, regex))
+                && wanted_tags.as_ref().map_or(true, |regex| has_tag(replacement, regex))
+        })
+        .collect::<Vec<_>>();
 
     if new_replacements.is_empty() && suppress_match {
         None
@@ -2268,6 +2263,10 @@ fn suppress_misspelled(ctx: &mut FilterCtx, replacements: Vec<String>) -> Option
 }
 
 fn is_misspelled_word(ctx: &FilterCtx, s: &str) -> bool {
+    if let Some(spelling) = ctx.data.spelling.as_ref() {
+        let words = crate::tokenizer::words::split(s, spelling.language(), ctx.tagger);
+        return words.into_iter().any(|range| spelling.is_misspelled(&s[range]));
+    }
     s.split_whitespace()
         .any(|token| !is_known_word_ctx(ctx, token))
 }
@@ -2289,6 +2288,7 @@ fn find_suggestions(ctx: &mut FilterCtx, variant: FindSuggVariant) -> Option<Jav
         .unwrap_or(false);
     let diacritics_mode = ctx.arg("Mode").map(|x| x == "diacritics").unwrap_or(false);
 
+    let mut is_word_tagged = true;
     let word: String = if word_from == "inmarker" {
         let mut w = ctx.matched_text.replace(' ', "");
         if variant == FindSuggVariant::Ca {
@@ -2298,7 +2298,9 @@ fn find_suggestions(ctx: &mut FilterCtx, variant: FindSuggVariant) -> Option<Jav
     } else {
         let pos: usize = word_from.parse().ok()?;
         let tokens = ctx.matched_token_refs();
-        tokens.get(pos.checked_sub(1)?)?.word().as_str().to_string()
+        let token = tokens.get(pos.checked_sub(1)?)?;
+        is_word_tagged = token.word().tags().iter().any(|reading| !matches!(reading.pos().as_str(), "" | "UNKNOWN"));
+        token.word().as_str().to_string()
     };
 
     let _ = (&desired_postag, &priority_postag, &remove_regex);
@@ -2311,10 +2313,15 @@ fn find_suggestions(ctx: &mut FilterCtx, variant: FindSuggVariant) -> Option<Jav
 
     // If the original word (tagged standalone) meets the requirement:
     // in diacritics mode, suppress the match.
-    let original_matches = ctx
-        .tagger
-        .get_tags_with_options(&word, Some(false), Some(false))
-        .any(|data| matches_full_regex(&desired_re, data.pos().as_str()));
+    let readings_of = |word: &str| -> Vec<(String, String)> {
+        let readings = match variant {
+            FindSuggVariant::Fr => crate::tokenizer::french::tags(ctx.tagger, word),
+            _ => ctx.tagger.get_tags_with_options(word, Some(false), Some(false)).collect(),
+        };
+        let text_of = |reading: &WordData| (reading.lemma().as_str().to_string(), reading.pos().as_str().to_string());
+        readings.iter().map(text_of).collect()
+    };
+    let original_matches = readings_of(&word).iter().any(|(_, tag)| matches_full_regex(&desired_re, tag));
     if original_matches && diacritics_mode {
         return None;
     }
@@ -2324,7 +2331,9 @@ fn find_suggestions(ctx: &mut FilterCtx, variant: FindSuggVariant) -> Option<Jav
     let mut replacements2: Vec<String> = Vec::new();
     let mut used_lemmas: Vec<String> = Vec::new();
 
-    let suggestions = spelling_suggestions(ctx, variant, &word);
+    let mut priority_count = 0;
+
+    let suggestions = spelling_suggestions(ctx, variant, &word, is_word_tagged);
     if std::env::var("NLPRULE_DEBUG_FILTER").is_ok() {
         eprintln!(
             "FindSuggestions: word={:?} candidates={:?}",
@@ -2338,16 +2347,7 @@ fn find_suggestions(ctx: &mut FilterCtx, variant: FindSuggVariant) -> Option<Jav
             break;
         }
         let cleaned = clean_suggestion(variant, &suggestion);
-        let analyzed: Vec<(String, String)> = ctx
-            .tagger
-            .get_tags_with_options(&cleaned, Some(false), Some(false))
-            .map(|data| {
-                (
-                    data.lemma().as_str().to_string(),
-                    data.pos().as_str().to_string(),
-                )
-            })
-            .collect();
+        let analyzed = readings_of(&cleaned);
 
         if is_suggestion_exception(variant, &analyzed) {
             continue;
@@ -2464,7 +2464,7 @@ fn find_suggestions(ctx: &mut FilterCtx, variant: FindSuggVariant) -> Option<Jav
     if !replacements_used {
         if replacements.is_empty() {
             replacements2.sort_by_key(|w| {
-                let d = osa_distance(&word.to_lowercase(), &w.to_lowercase());
+                let d = osa_distance(&word, w);
                 if d > 4 {
                     8
                 } else {
@@ -2488,11 +2488,8 @@ fn find_suggestions(ctx: &mut FilterCtx, variant: FindSuggVariant) -> Option<Jav
     }
 
     definitive.retain(|x| x != &ctx.matched_text);
-    definitive.dedup();
-
-    if definitive.is_empty() {
-        return None;
-    }
+    let mut seen = HashSet::new();
+    definitive.retain(|text| seen.insert(text.clone()));
 
     keep(ctx, definitive)
 }
@@ -2575,53 +2572,48 @@ fn make_wrong(s: &str) -> String {
         ('i', 'ï'),
         ('o', 'ö'),
         ('u', 'ù'),
+        ('á', 'ä'),
+        ('é', 'ë'),
+        ('í', 'ï'),
+        ('ó', 'ö'),
+        ('ú', 'ù'),
+        ('à', 'ä'),
+        ('è', 'ë'),
+        ('ì', 'i'),
+        ('ò', 'ö'),
+        ('ï', 'ì'),
+        ('ü', 'ù'),
     ] {
         if s.contains(plain) {
             return s.replace(plain, &wrong.to_string());
         }
     }
-    s.to_string()
+    format!("{}-", s)
 }
 
 /// `getSpellingSuggestions`: near words from the speller dictionary.
-fn spelling_suggestions(ctx: &FilterCtx, variant: FindSuggVariant, word: &str) -> Vec<String> {
+fn spelling_suggestions(ctx: &FilterCtx, variant: FindSuggVariant, word: &str, is_tagged: bool) -> Vec<String> {
     if let Some(spelling) = ctx.data.spelling.as_ref() {
-        return spelling.similar_words(word);
+        if variant != FindSuggVariant::Fr {
+            return spelling.similar_words(word);
+        }
+        // the corrections of the word, which gets a mistake if there is none
+        let wrong_word = if is_tagged { make_wrong(word) } else { word.to_string() };
+        let mut suggestions = spelling.corrections(&wrong_word, ctx.tagger);
+        if let Some(singular) = wrong_word.strip_suffix('s') {
+            suggestions.extend(spelling.corrections(singular, ctx.tagger));
+        }
+        if matches!(wrong_word.as_str(), "a" | "e" | "i" | "o" | "u" | "é") {
+            suggestions.extend(spelling.corrections(&format!("{}s", wrong_word), ctx.tagger));
+        }
+        return suggestions;
     }
     let speller = match ctx.data.speller.as_ref() {
         Some(s) if !s.is_empty() => s,
         _ => return Vec::new(),
     };
 
-    if variant == FindSuggVariant::Fr {
-        // LT tags the source token first: if it has readings, the word is
-        // mangled so the speller rule still produces suggestions
-        let is_tagged = ctx
-            .tagger
-            .get_tags_with_options(word, Some(false), Some(false))
-            .next()
-            .is_some();
-        let base = if is_tagged {
-            make_wrong(word)
-        } else {
-            word.to_string()
-        };
-        let mut words_to_check = vec![base.clone()];
-        if let Some(stripped) = base.strip_suffix('s') {
-            words_to_check.push(stripped.to_string());
-        }
-        if base.ends_with(['a', 'e', 'i', 'o', 'u', 'é']) {
-            words_to_check.push(format!("{}s", base));
-        }
-        let mut out = Vec::new();
-        for w in words_to_check {
-            // the French speller rule uses edit distance 1
-            out.extend(speller.find_similar_ignoring_diacritics(&w, 1));
-        }
-        out
-    } else {
-        speller.find_similar(word, 2)
-    }
+    speller.find_similar(word, 2)
 }
 
 // ---------------------------------------------------------------------------
@@ -3718,8 +3710,7 @@ fn interrogative_verb(ctx: &mut FilterCtx, replacements: Vec<String>) -> Option<
     } else if pmatches("R pers obj.*") {
         Some("V.* (imp) .*")
     } else if pmatches(".* 1 s") {
-        // extra participle suggestions below
-        None
+        Some("V .*(ind|cond).* 1 s")
     } else if pmatches(".* 2 s") {
         Some("V .*(ind|cond).* 2 s")
     } else if pmatches(".* 3( [mfe])? s") {
@@ -3738,59 +3729,71 @@ fn interrogative_verb(ctx: &mut FilterCtx, replacements: Vec<String>) -> Option<
     let separator = if pronoun_text.starts_with('-') { "" } else { "-" };
     let mut out: Vec<String> = Vec::new();
 
-    if pmatches(".* 1 s") {
-        // extra participle suggestions: "trompé-je", "trompè-je"
-        if let Some(synth) = ctx.synth {
-            let reading = verb
-                .word()
-                .tags()
-                .iter()
-                .find(|d| matches_full(&Regex::new("V .*".into()), d.pos().as_str()));
-            if let Some(data) = reading {
-                let re = Regex::new(r"V ppa [me] sp?".to_string());
-                let participles = synth.synthesize_regex(data.lemma().as_str(), &re);
-                if let Some(first) = participles.first() {
-                    if first.ends_with('é') {
-                        out.push(format!("{}{}{}", first, separator, pronoun_text));
-                        let stem: String = first.chars().take(first.chars().count() - 1).collect();
-                        out.push(format!("{}{}{}{}", stem, separator, "è", pronoun_text));
-                    }
-                }
+    // "trompe-je" -> "trompé-je"
+    if desired.map_or(false, |tags| tags.ends_with("1 s")) {
+        let is_verb = Regex::new("V .*".into());
+        let reading = verb.word().tags().iter().find(|reading| matches_full(&is_verb, reading.pos().as_str()));
+        let participles = match (ctx.synth, reading) {
+            (Some(synth), Some(reading)) => {
+                synth.synthesize_regex(reading.lemma().as_str(), &Regex::new(r"V ppa [me] sp?".into()))
+            }
+            _ => Vec::new(),
+        };
+        if let Some(stem) = participles.first().and_then(|participle| participle.strip_suffix('é')) {
+            out.extend(["é", "è"].iter().map(|ending| format!("{}{}{}{}", stem, ending, separator, pronoun_text)));
+        }
+    }
+    if let (Some(desired), Some(spelling), true) = (desired, ctx.data.spelling.as_ref(), out.is_empty()) {
+        let desired = Regex::new(desired.to_string());
+        let is_tagged = verb.word().tags().iter().any(|reading| !matches!(reading.pos().as_str(), "" | "UNKNOWN"));
+        let verb_text = verb.word().as_str();
+        let wrong_verb = if is_tagged { make_wrong_verb(verb_text) } else { verb_text.to_string() };
+        for candidate in spelling.corrections(&wrong_verb, ctx.tagger) {
+            let readings = crate::tokenizer::french::tags(ctx.tagger, &candidate);
+            if !readings.iter().any(|reading| matches_full(&desired, reading.pos().as_str())) {
+                continue;
+            }
+            let mut suggestion = format!("{}{}{}", candidate, separator, pronoun_text);
+            if suggestion.eq_ignore_ascii_case("peux-je") {
+                suggestion = preserve_case("puis-je", &suggestion);
+            }
+            match suggestion.strip_suffix("e-je") {
+                Some(stem) => out.extend([format!("{}é-je", stem), format!("{}è-je", stem)]),
+                None => out.push(suggestion),
             }
         }
-    } else if let Some(desired) = desired {
-        if let Some(speller) = ctx.data.speller.as_ref() {
-            let verb_text = verb.word().as_str();
-            let candidates: Vec<String> =
-                speller.find_similar_ignoring_diacritics(verb_text, 1);
-            let desired_re = Regex::new(desired.to_string());
-            for candidate in candidates {
-                let tags: Vec<String> = ctx
-                    .tagger
-                    .get_tags_with_options(&candidate, Some(false), Some(false))
-                    .map(|d| d.pos().as_str().to_string())
-                    .collect();
-                if tags.iter().any(|t| matches_full(&desired_re, t)) {
-                    let mut sugg = format!("{}{}{}", candidate, separator, pronoun_text);
-                    if sugg.eq_ignore_ascii_case("peux-je") {
-                        sugg = preserve_case("puis-je", &sugg);
-                    }
-                    if sugg.ends_with("e-je") {
-                        let stem = &sugg[..sugg.len() - 4];
-                        out.push(format!("{}é-je", stem));
-                        out.push(format!("{}è-je", stem));
-                    } else if !out.contains(&sugg) {
-                        out.push(sugg);
-                    }
-                }
-            }
-        }
+        let mut seen = HashSet::new();
+        out.retain(|suggestion| seen.insert(suggestion.clone()));
     }
 
     if out.is_empty() {
         keep(ctx, replacements)
     } else {
         keep(ctx, out)
+    }
+}
+
+/// `makeWrong` of `InterrogativeVerbFilter`, which is not the same as [make_wrong]
+fn make_wrong_verb(word: &str) -> String {
+    const PAIRS: [(char, char); 14] = [
+        ('a', 'ä'),
+        ('e', 'ë'),
+        ('i', 'í'),
+        ('o', 'ö'),
+        ('u', 'ü'),
+        ('é', 'ë'),
+        ('à', 'ä'),
+        ('è', 'ë'),
+        ('ù', 'ü'),
+        ('â', 'ä'),
+        ('ê', 'ë'),
+        ('î', 'ï'),
+        ('ô', 'ö'),
+        ('û', 'ü'),
+    ];
+    match PAIRS.iter().find(|(correct, _)| word.contains(*correct)) {
+        Some((correct, wrong)) => word.replace(*correct, &wrong.to_string()),
+        None => format!("{}-", word),
     }
 }
 

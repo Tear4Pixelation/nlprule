@@ -464,14 +464,27 @@ impl GraphIndices {
 pub struct MatchSentence<'t> {
     sentence: &'t Sentence<'t>,
     sent_start: &'t Token<'t>,
+    immunized: Vec<bool>,
 }
 
 impl<'t> MatchSentence<'t> {
     pub fn new(sentence: &'t Sentence<'t>) -> Self {
+        let is_immunized = |token: &Token| token.chunks().iter().any(|chunk| chunk == "_immunized");
+        let immunized = if sentence.iter().any(is_immunized) {
+            iter::once(false).chain(sentence.iter().map(is_immunized)).collect()
+        } else {
+            Vec::new()
+        };
         MatchSentence {
             sentence,
             sent_start: Token::sent_start(),
+            immunized,
         }
+    }
+
+    /// Which words the disambiguation protected from the grammar rules, or nothing if there are none
+    pub fn immunized(&self) -> &[bool] {
+        &self.immunized
     }
 
     pub fn index(&self, index: usize) -> &Token {
@@ -545,6 +558,11 @@ impl<'t> MatchGraph<'t> {
             .expect("only valid graph indices exist")
     }
 
+    /// The index of this ID, if there is such an element.
+    pub fn find_index(&self, id: GraphId) -> Option<usize> {
+        self.id_to_idx.get(id)
+    }
+
     pub fn groups(&self) -> &[Group] {
         &self.groups[..]
     }
@@ -610,7 +628,14 @@ pub struct Composition {
 }
 
 impl Composition {
-    fn next_can_match(&self, context: Context, position: usize, index: usize) -> bool {
+    /// Whether the part matches the word. Immunized words can only be skipped.
+    fn part_matches(&self, part: usize, context: Context, position: usize, immunized: &[bool]) -> bool {
+        let part = &self.parts[part];
+        !(part.visible && immunized.get(position).map_or(false, |is_immunized| *is_immunized))
+            && part.atom.is_match(context, position)
+    }
+
+    fn next_can_match(&self, context: Context, position: usize, index: usize, immunized: &[bool]) -> bool {
         let next_required_pos = match self.parts[index + 1..]
             .iter()
             .position(|x| x.quantifier.min > 0)
@@ -619,17 +644,16 @@ impl Composition {
             None => self.parts.len(),
         };
 
-        self.parts[index + 1..next_required_pos]
-            .iter()
-            .any(|x| x.atom.is_match(context, position))
+        (index + 1..next_required_pos).any(|part| self.part_matches(part, context, position, immunized))
     }
 
     fn apply_recursive<'t>(
         &'t self,
-        sentence: &'t MatchSentence,
+        sentence: &MatchSentence,
         mut position: usize,
         mut cur_atom_idx: usize,
         mut graph: MatchGraph<'t>,
+        immunized: &[bool],
     ) -> Option<MatchGraph<'t>> {
         let mut cur_count = 0;
         let is_match = loop {
@@ -653,21 +677,21 @@ impl Composition {
             }
 
             if cur_count >= part.quantifier.min && cur_atom_idx + 1 < self.parts.len() {
-                if !part.greedy && self.next_can_match((sentence, &graph), position, cur_atom_idx) {
+                if !part.greedy && self.next_can_match((sentence, &graph), position, cur_atom_idx, immunized) {
                     cur_atom_idx += 1;
                     cur_count = 0;
                     continue;
                 }
                 if part.greedy {
                     if let Some(graph) =
-                        self.apply_recursive(sentence, position, cur_atom_idx + 1, graph.clone())
+                        self.apply_recursive(sentence, position, cur_atom_idx + 1, graph.clone(), immunized)
                     {
                         return Some(graph);
                     }
                 }
             }
 
-            if part.atom.is_match((sentence, &graph), position) {
+            if self.part_matches(cur_atom_idx, (sentence, &graph), position, immunized) {
                 let group = &mut graph.groups[cur_atom_idx + 1];
 
                 // set the group beginning if the char end was zero (i. e. the group was empty)
@@ -701,8 +725,19 @@ impl Composition {
 
     pub fn apply<'t>(
         &'t self,
-        sentence: &'t MatchSentence,
+        sentence: &MatchSentence,
         start: usize,
+    ) -> Option<MatchGraph<'t>> {
+        self.apply_except(sentence, start, &[])
+    }
+
+    /// Like [Composition::apply], but no element matches the immunized words. They are given by position, words which
+    /// are not in the list are not immunized.
+    pub fn apply_except<'t>(
+        &'t self,
+        sentence: &MatchSentence,
+        start: usize,
+        immunized: &[bool],
     ) -> Option<MatchGraph<'t>> {
         // this path is extremely hot so more optimizations are done
 
@@ -713,9 +748,7 @@ impl Composition {
         };
 
         if self.parts[0].quantifier.min > 0
-            && !self.parts[0]
-                .atom
-                .is_match((sentence, &DEFAULT_GRAPH), start)
+            && !self.part_matches(0, (sentence, &DEFAULT_GRAPH), start, immunized)
         {
             return None;
         }
@@ -727,7 +760,7 @@ impl Composition {
             &self.id_to_idx,
         );
 
-        self.apply_recursive(sentence, position, 0, graph)
+        self.apply_recursive(sentence, position, 0, graph, immunized)
     }
 }
 

@@ -646,7 +646,7 @@ pub struct Rule {
     pub premium: Option<String>,
     /// LT 6.x tone tags; accepted but unused.
     pub tone_tags: Option<String>,
-    /// LT 6.5 attributes parsed but not differentiated
+    /// How many earlier matches a text must have before the rule reports one (only for repeated words)
     #[serde(default, rename = "min_prev_matches")]
     pub min_prev_matches: Option<String>,
     #[serde(default, rename = "distance_tokens")]
@@ -1406,10 +1406,14 @@ pub fn read_rules<P: AsRef<std::path::Path>>(
                     RuleContainer::Rule(rule) => {
                         vec![Ok((rule, None, category))]
                     }
-                    RuleContainer::RuleGroup(rule_group) => flatten_group!(rule_group, category)
-                        .into_iter()
-                        .map(Ok)
-                        .collect(),
+                    RuleContainer::RuleGroup(mut rule_group) => {
+                        for rule in &mut rule_group.rules {
+                            if rule.min_prev_matches.is_none() {
+                                rule.min_prev_matches = rule_group.min_prev_matches.clone();
+                            }
+                        }
+                        flatten_group!(rule_group, category).into_iter().map(Ok).collect()
+                    }
                     RuleContainer::Unification(unification) => {
                         unifications.push(unification);
 

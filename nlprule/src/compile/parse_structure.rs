@@ -523,6 +523,7 @@ fn parse_match(m: structure::Match, engine: &Engine, info: &mut BuildInfo) -> Re
                 regex: Regex::from_java_regex(&postag, true, true)?,
                 raw: postag.clone(),
                 replace: m.postag_replace.clone(),
+                sets_pos: m.setpos.as_deref() == Some("yes"),
             }),
             None | Some("no") => Some(PosTagSelector::Exact(postag)),
             x => panic!("unknown postag_regex value {:?}", x),
@@ -619,9 +620,11 @@ fn parse_synthesizer_text(text: &str, engine: &Engine) -> Result<Vec<Synthesizer
 
 fn parse_suggestion(
     data: structure::Suggestion,
+    is_suppressed_by_rule: bool,
     engine: &Engine,
     info: &mut BuildInfo,
 ) -> Result<Synthesizer, Error> {
+    let suppresses_misspelled = is_suppressed_by_rule || data.suppress_misspelled.as_deref() == Some("yes");
     let mut parts = Vec::new();
     for part in data.parts {
         match part {
@@ -636,6 +639,7 @@ fn parse_suggestion(
 
     Ok(Synthesizer {
         parts,
+        suppresses_misspelled,
         case: match engine {
             Engine::Token(_) => CaseSource::Words,
             Engine::Text(_, _) => CaseSource::SentenceStart,
@@ -782,7 +786,7 @@ fn parse_antipatterns(
     let mut out = Vec::new();
     for pattern in antipatterns.into_iter().flatten() {
         let unify_filters = parse_features(&pattern, unifications, info);
-        let (composition, ..) = parse_pattern(pattern.clone(), info)?;
+        let (composition, start, end) = parse_pattern(pattern.clone(), info)?;
         let unify_mask: Vec<_> = composition.parts.iter().map(|part| part.unify).collect();
         let unification = if unify_filters.is_empty() {
             None
@@ -796,6 +800,8 @@ fn parse_antipatterns(
         out.push(Shared::new(AntiPattern {
             composition,
             unification,
+            start: GraphId(start),
+            end: GraphId(end),
         }));
     }
     Ok(out)
@@ -873,17 +879,18 @@ fn parse_features(
     info: &mut BuildInfo,
 ) -> Vec<Vec<PosFilter>> {
     let mut filters = Vec::new();
-    let mut parse_feature = |id: &str| -> Vec<PosFilter> {
+    let mut parse_feature = |feature: &structure::Feature| -> Vec<PosFilter> {
         let unification = unifications
             .as_ref()
             .unwrap()
             .iter()
-            .find(|x| x.feature == id)
+            .find(|x| x.feature == feature.id)
             .unwrap();
 
         unification
             .equivalences
             .iter()
+            .filter(|equiv| feature.types.is_empty() || feature.types.iter().any(|kind| kind.id == equiv.kind))
             .map(|equiv| {
                 match &equiv.token.postag {
                     // `<token/>` (sr): the equivalence applies to any token
@@ -900,11 +907,11 @@ fn parse_features(
 
     for part in &pattern.parts {
         match part {
-            structure::PatternPart::Feature(feature) => filters.push(parse_feature(&feature.id)),
+            structure::PatternPart::Feature(feature) => filters.push(parse_feature(feature)),
             structure::PatternPart::Marker(marker) => {
                 for token_combination in &marker.tokens {
                     if let structure::TokenCombination::Feature(feature) = token_combination {
-                        filters.push(parse_feature(&feature.id));
+                        filters.push(parse_feature(feature));
                     }
                 }
             }
@@ -983,13 +990,14 @@ impl Rule {
 
         let mut message_parts = Vec::new();
         let mut suggesters: Vec<Synthesizer> = Vec::new();
+        let needs_correction = data.message.suppress_misspelled.as_deref() == Some("yes");
 
         for part in data.message.parts {
             match part {
                 structure::MessagePart::Suggestion(suggestion) => {
-                    let suggester = parse_suggestion(suggestion.clone(), &engine, info)?;
+                    let suggester = parse_suggestion(suggestion.clone(), needs_correction, &engine, info)?;
                     // simpler to just parse a second time than cloning the result
-                    message_parts.extend(parse_suggestion(suggestion, &engine, info)?.parts);
+                    message_parts.extend(parse_suggestion(suggestion, needs_correction, &engine, info)?.parts);
                     suggesters.push(suggester);
                 }
                 structure::MessagePart::Text(text) => {
@@ -1008,7 +1016,7 @@ impl Rule {
 
         if let Some(suggestions) = data.suggestions {
             for suggestion in suggestions {
-                suggesters.push(parse_suggestion(suggestion, &engine, info)?);
+                suggesters.push(parse_suggestion(suggestion, needs_correction, &engine, info)?);
             }
         }
 
@@ -1115,7 +1123,9 @@ impl Rule {
             unification,
             examples,
             suggesters,
+            needs_correction,
             message: Synthesizer {
+                suppresses_misspelled: false,
                 parts: message_parts,
                 case: CaseSource::SentenceStart,
             },
