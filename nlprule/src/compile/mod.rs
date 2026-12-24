@@ -8,13 +8,14 @@ use std::{
     io::{self, BufReader, BufWriter},
     num::ParseIntError,
     path::{Path, PathBuf},
-    str::FromStr,
     sync::Arc,
 };
 
 use crate::{
     rules::Rules,
-    tokenizer::{chunk::Chunker, multiword::MultiwordTagger, tag::Tagger, Tokenizer},
+    tokenizer::{
+        chunk::Chunker, multiword::MultiwordTagger, sentences::SentenceSplitter, tag::Tagger, Tokenizer,
+    },
     types::DefaultHasher,
 };
 use log::info;
@@ -89,7 +90,7 @@ pub enum Error {
     #[error(transparent)]
     Json(#[from] serde_json::Error),
     #[error(transparent)]
-    Srx(#[from] srx::Error),
+    Srx(#[from] roxmltree::Error),
     #[error("language options do not exist for '{lang_code}'")]
     LanguageOptionsDoNotExist { lang_code: String },
     #[error(transparent)]
@@ -128,11 +129,13 @@ pub fn compile(
         .map(|x| x.to_string())
         .collect();
 
-    let tokenizer_lang_options = utils::tokenizer_lang_options(&lang_code).ok_or_else(|| {
+    let mut tokenizer_lang_options = utils::tokenizer_lang_options(&lang_code).ok_or_else(|| {
         Error::LanguageOptionsDoNotExist {
             lang_code: lang_code.clone(),
         }
     })?;
+
+    tokenizer_lang_options.language = lang_code.trim().to_string();
 
     let rules_lang_options =
         utils::rules_lang_options(&lang_code).ok_or_else(|| Error::LanguageOptionsDoNotExist {
@@ -150,6 +153,8 @@ pub fn compile(
         &paths.tag_remove_paths,
         &common_words,
         tagger_lang_options,
+        // only the Polish dictionary has several tags in one entry, in the others "+" is a part of tags
+        lang_code.trim() == "pl",
     )?;
 
     let mut hasher = DefaultHasher::default();
@@ -237,7 +242,7 @@ pub fn compile(
         &mut build_info,
         chunker,
         multiword_tagger,
-        srx::SRX::from_str(&fs::read_to_string(&paths.srx_path)?)?.language_rules(lang_code.clone()),
+        SentenceSplitter::from_srx(&fs::read_to_string(&paths.srx_path)?, lang_code.trim())?,
         tokenizer_lang_options,
     )?;
     build_info.set_lang(lang_code.clone());

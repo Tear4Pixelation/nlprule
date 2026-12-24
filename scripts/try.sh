@@ -11,7 +11,7 @@ export NLPRULE_DATE_ANCHOR=2014-01-01
 out=storage/slim
 cargo build --release -p nlprule --features compile,bin,zh,ja --bins 2>&1 | grep -E "^error" -A14 && exit 1
 mkdir -p "$out"
-cp target/release/{check_server,compile,sizes,run} "$out/"
+cp target/release/{check_server,compile,sizes,run,tokens} "$out/"
 
 check() { # <lang> <corpus> <sentences>
     local lang=$1 corpus=$2 sentences=$3 temp
@@ -32,8 +32,10 @@ check() { # <lang> <corpus> <sentences>
 for lang in "$@"; do
     (
         rm -f "$out/${lang}_rules.bin"
+        started=$(date +%s)
         env -u RAYON_NUM_THREADS "$out/compile" --build-dir "data/lang/$lang" --tokenizer-out "$out/${lang}_tokenizer.bin" \
             --rules-out "$out/${lang}_rules.bin" > "$out/$lang.compile.log" 2>&1 || tail -3 "$out/$lang.compile.log"
+        echo "$lang compiled in $(($(date +%s) - started)) s"
         check "$lang" corpus "storage/corpus/$lang.txt" &
         check "$lang" tatoeba "data/tatoeba/$lang.txt" &
         if [ -n "${SIZES:-}" ]; then

@@ -83,21 +83,12 @@ def main():
         if (out / "tokenizer.json").exists():
             existing_tok = json.loads((out / "tokenizer.json").read_text())
 
-        # language-specific join regexes beyond the URL one survive a regen
-        extra_joins = [
-            r
-            for r in existing_tok.get("extra_join_regexes", [])
-            if r != URL_JOIN_REGEX
-        ]
         tokenizer_cfg = {
             "allow_errors": True,
             "ignore_ids": [],
-            "extra_join_regexes": [URL_JOIN_REGEX] + extra_joins,
         }
         # preserve settings not derived here (e.g. cjk_segmentation)
-        for key in ("cjk_segmentation", "extra_split_chars", "split_contractions",
-                        "breton_apostrophes", "apostrophe_glue_after_known",
-                        "split_edge_hyphens"):
+        for key in ("cjk_segmentation",):
             if key in existing_tok:
                 tokenizer_cfg[key] = existing_tok[key]
         (out / "tokenizer.json").write_text(json.dumps(tokenizer_cfg, indent=4) + "\n")

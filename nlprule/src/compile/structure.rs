@@ -1324,6 +1324,8 @@ pub fn read_rules<P: AsRef<std::path::Path>>(
             .read_to_string(&mut raw_xml)
             .unwrap();
     }
+    // some comments contain "--", which is not valid XML
+    let raw_xml = strip_comments(&raw_xml);
     let raw_xml = strip_empty_antipatterns(&raw_xml);
     let raw_xml = expand_phrases(&raw_xml);
     let regex_defs = extract_regex_rule_defs(&raw_xml);
@@ -1393,6 +1395,32 @@ pub fn read_rules<P: AsRef<std::path::Path>>(
             .collect(),
         regex_defs,
     )
+}
+
+/// Removes comments, also nested ones, which are not valid XML but occur in the build directories.
+fn strip_comments(xml: &str) -> String {
+    let mut stripped = String::with_capacity(xml.len());
+    let mut rest = xml;
+    let mut depth = 0;
+    loop {
+        let start = rest.find("<!--");
+        let end = if depth > 0 { rest.find("-->") } else { None };
+        let (position, length, is_start) = match (start, end) {
+            (Some(start), Some(end)) if start < end => (start, 4, true),
+            (_, Some(end)) => (end, 3, false),
+            (Some(start), None) if depth == 0 => (start, 4, true),
+            _ => break,
+        };
+        if depth == 0 {
+            stripped.push_str(&rest[..position]);
+        }
+        depth = if is_start { depth + 1 } else { depth - 1 };
+        rest = &rest[position + length..];
+    }
+    if depth == 0 {
+        stripped.push_str(rest);
+    }
+    stripped
 }
 
 pub fn read_disambiguation_rules<P: AsRef<std::path::Path>>(

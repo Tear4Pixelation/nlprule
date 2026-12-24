@@ -19,13 +19,9 @@ fn main() {
         println!();
         return;
     }
-    let mut tokenizer = Tokenizer::new(&args[1]).unwrap();
+    let tokenizer = Tokenizer::new(&args[1]).unwrap();
     // optional third argument: the language code, enables the language
-    // specific behavior of the built-in Java-only rules and the
-    // language-specific tokenizer modes (Breton apostrophes)
-    if args.get(3).map_or(false, |l| l == "br") {
-        tokenizer.set_breton_apostrophes(true);
-    }
+    // specific behavior of the built-in Java-only rules
     let mut rules = match args.get(3) {
         Some(lang) => Rules::with_lang(&args[2], lang).unwrap(),
         None => Rules::new(&args[2]).unwrap(),

@@ -22,10 +22,7 @@ fn main() {
     env_logger::init();
     let opts = Opts::parse();
 
-    let mut tokenizer = Tokenizer::new(opts.tokenizer).unwrap();
-    if opts.lang.as_deref() == Some("br") {
-        tokenizer.set_breton_apostrophes(true);
-    }
+    let tokenizer = Tokenizer::new(opts.tokenizer).unwrap();
     let rules_container = Rules::new(opts.rules).unwrap();
     let rules = rules_container.rules();
 

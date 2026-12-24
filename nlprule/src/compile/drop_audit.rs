@@ -8,6 +8,7 @@
 use super::structure;
 
 #[test]
+#[ignore] // needs build directories in data2
 fn drop_audit() {
     let root = match std::env::var("DROP_AUDIT_ROOT") {
         Ok(x) => std::env::temp_dir().join(x).display().to_string(), // unused branch guard

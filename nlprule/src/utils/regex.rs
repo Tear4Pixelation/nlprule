@@ -83,6 +83,11 @@ impl Regex {
         self.regex().is_match(text)
     }
 
+    /// Start and end of the first match which does not start before the position.
+    pub fn find_at(&self, text: &str, position: usize) -> Option<(usize, usize)> {
+        self.regex().find_at(text, position)
+    }
+
     pub fn captures_iter<'r, 't>(&'r self, text: &'t str) -> regex_impl::CaptureMatches<'r, 't> {
         self.regex().captures_iter(text)
     }
@@ -152,6 +157,12 @@ mod regex_impl_fancy {
         pub fn is_match(&self, text: &str) -> bool {
             // errors are treated as non-matches
             self.regex.is_match(text).unwrap_or(false)
+        }
+
+        pub fn find_at(&self, text: &str, position: usize) -> Option<(usize, usize)> {
+            // errors treated as not matching
+            let found = self.regex.find_from_pos(text, position).ok()??;
+            Some((found.start(), found.end()))
         }
 
         pub fn captures_iter<'r, 't>(&'r self, text: &'t str) -> CaptureMatches<'r, 't> {
@@ -317,6 +328,14 @@ mod regex_impl_onig {
             self.regex.is_match(text)
         }
 
+        pub fn find_at(&self, text: &str, position: usize) -> Option<(usize, usize)> {
+            let mut region = onig::Region::new();
+            let options = onig::SearchOptions::SEARCH_OPTION_NONE;
+            self.regex
+                .search_with_options(text, position, text.len(), options, Some(&mut region))
+                .and_then(|_| region.pos(0))
+        }
+
         pub fn captures_iter<'r, 't>(&'r self, text: &'t str) -> CaptureMatches<'r, 't> {
             CaptureMatches(self.regex.captures_iter(text), text)
         }
@@ -409,6 +428,12 @@ mod regex_impl_all {
                 self.fancy_regex
             );
             match_fancy
+        }
+
+        pub fn find_at(&self, text: &str, position: usize) -> Option<(usize, usize)> {
+            let out = self.fancy_regex.find_at(text, position);
+            assert_eq!(out, self.onig_regex.find_at(text, position), "{:?}", self.fancy_regex);
+            out
         }
 
         pub fn captures_iter<'r, 't>(&'r self, text: &'t str) -> CaptureMatches<'r, 't> {

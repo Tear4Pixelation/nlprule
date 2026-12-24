@@ -893,3 +893,34 @@ mod fr_regex_tests {
         assert!(r.is_match("P+D f s"));
     }
 }
+
+/// Compiles a regex with a faster engine if it is so simple that both engines treat it the same way.
+pub fn fast_regex(regex: &str) -> Option<::regex::Regex> {
+    let (regex, ignores_case) = match regex.strip_suffix("(?i)") {
+        Some(regex) => (regex, true),
+        None => (regex, false),
+    };
+    let has_special_syntax = regex.contains('\\')
+        // options, lookaround and possessive or lazy quantifiers
+        || regex.replace("(?:", "(").contains("(?")
+        || ["*+", "++", "?+", "}+", "*?", "+?", "??", "}?"].iter().any(|part| regex.contains(part));
+    let mut in_class = false;
+    let mut previous = ' ';
+    for char in regex.chars() {
+        match char {
+            '[' if in_class => return None,
+            '[' => in_class = true,
+            ']' => in_class = false,
+            '&' | '~' | '-' if in_class && previous == char => return None,
+            _ => {}
+        }
+        previous = char;
+    }
+    if has_special_syntax {
+        return None;
+    }
+    ::regex::RegexBuilder::new(regex)
+        .case_insensitive(ignores_case)
+        .build()
+        .ok()
+}

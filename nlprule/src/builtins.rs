@@ -477,6 +477,7 @@ pub(crate) fn text_family_ids(lang: Option<&str>) -> Vec<&'static str> {
         out.push("DE_AGREEMENT2");
         out.push("DE_VERBAGREEMENT");
         out.push("DE_CASE");
+        out.push("DE_SUBJECT_VERB_AGREEMENT");
     }
     if lang == "ru" {
         out.push("RU_COMPOUNDS");

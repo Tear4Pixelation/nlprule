@@ -42,9 +42,10 @@ impl Tagger {
     fn get_lines<S1: AsRef<Path>, S2: AsRef<Path>>(
         paths: &[S1],
         remove_paths: &[S2],
+        splits_tags: bool,
     ) -> std::io::Result<Vec<(String, String, String)>> {
         let mut output = Vec::new();
-        let mut disallowed: Vec<String> = Vec::new();
+        let mut disallowed: HashSet<String> = HashSet::new();
 
         for path in remove_paths {
             if !path.as_ref().exists() {
@@ -59,7 +60,7 @@ impl Tagger {
                     continue;
                 }
 
-                disallowed.push(line.to_string());
+                disallowed.insert(line.to_string());
             }
         }
 
@@ -78,7 +79,7 @@ impl Tagger {
                     continue;
                 }
 
-                if disallowed.iter().any(|x| x == line) {
+                if disallowed.contains(line) {
                     continue;
                 }
 
@@ -92,9 +93,14 @@ impl Tagger {
 
                 let word = parts[0].to_string();
                 let inflection = parts[1].to_string();
-                let tag = parts[2].to_string();
 
-                output.push((word, inflection, tag))
+                if splits_tags {
+                    for tag in parts[2].split('+') {
+                        output.push((word.clone(), inflection.clone(), tag.to_string()));
+                    }
+                } else {
+                    output.push((word, inflection, parts[2].to_string()));
+                }
             }
         }
 
@@ -109,12 +115,15 @@ impl Tagger {
     /// * `remove_paths`: Paths to files where each line contains the word, lemma and tag, respectively,
     /// separated by tabs, to be removed from the tagger if present in the files from `paths`.
     ///
+    /// * `splits_tags`: Whether a line can have several tags, separated by `+`.
+    ///
     /// Also returns all known words, sorted. The words do not have IDs yet, see [BuildInfo::word_ids].
     pub(in crate::compile) fn from_dumps<S1: AsRef<Path>, S2: AsRef<Path>>(
         paths: &[S1],
         remove_paths: &[S2],
         common_words: &HashSet<String>,
         lang_options: TaggerLangOptions,
+        splits_tags: bool,
     ) -> std::io::Result<(Self, Vec<String>)> {
         let mut tag_store = HashSet::new();
         let mut word_store = HashSet::new();
@@ -122,7 +131,7 @@ impl Tagger {
         // add language specific special tags
         tag_store.extend(lang_options.extra_tags.iter().map(|x| x.as_str()));
 
-        let lines = Tagger::get_lines(paths, remove_paths)?;
+        let lines = Tagger::get_lines(paths, remove_paths, splits_tags)?;
 
         let punct = "!\"#$%&\\'()*+,-./:;<=>?@[\\]^_`{|}~";
         for i in 0..punct.len() {
@@ -309,33 +318,49 @@ impl TextMatcher {
 
     /// Indices of all known words which match, `None` if there are too many.
     fn matching_words(matcher: &Matcher, regex: &Regex, info: &BuildInfo) -> Option<Vec<u32>> {
-        let is_match = |index: &u32| matcher.is_match(info.word(*index), None, None);
-
-        let words: Vec<u32> = match matching_texts(regex.as_str()).filter(|_| !matcher.negate) {
-            // a regex which only matches a few texts can be looked up instead of matching every word against the regex
-            Some(literals) => {
-                let mut words: Vec<_> = literals
-                    .iter()
-                    .flat_map(|word| info.words_ignoring_case(word))
-                    .copied()
-                    .filter(is_match)
-                    .collect();
-                words.sort_unstable();
-                words.dedup();
-                words
-            }
-            None => info
-                .word_indices()
-                .maybe_par_iter()
-                .map(|index| *index)
-                .filter(is_match)
-                .collect(),
-        };
-
         // there are some regexes which match lots of strings
         // this cutoff is pretty arbitrary but without any threshold the size of some sets blows up
         // the vast majority of regexes matches less than 100 strings from manual inspection
-        Some(words).filter(|words| words.len() <= 100)
+        const MAX_WORDS: usize = 100;
+        /// Matching stops after this many words if there are too many matches already
+        const CHUNK_SIZE: usize = 1 << 16;
+
+        let is_match = |index: &u32| matcher.is_match(info.word(*index), None, None);
+
+        // a regex which only matches a few texts can be looked up instead of matching every word against the regex
+        if let Some(literals) = matching_texts(regex.as_str()).filter(|_| !matcher.negate) {
+            let mut words: Vec<_> = literals
+                .iter()
+                .flat_map(|word| info.words_ignoring_case(word))
+                .copied()
+                .filter(is_match)
+                .collect();
+            words.sort_unstable();
+            words.dedup();
+            return Some(words).filter(|words| words.len() <= MAX_WORDS);
+        }
+
+        let fast_regex = super::utils::fast_regex(regex.as_str());
+        let mut words = Vec::new();
+        for chunk in info.word_indices().chunks(CHUNK_SIZE) {
+            words.extend(
+                chunk
+                    .maybe_par_iter()
+                    .map(|index| *index)
+                    .filter(|index| match &fast_regex {
+                        // the matcher treats some words differently, e.g. empty ones
+                        Some(regex) => {
+                            regex.is_match(info.word(*index)) != matcher.negate && is_match(index)
+                        }
+                        None => is_match(index),
+                    })
+                    .collect::<Vec<u32>>(),
+            );
+            if words.len() > MAX_WORDS {
+                return None;
+            }
+        }
+        Some(words)
     }
 }
 
@@ -518,7 +543,7 @@ impl Tokenizer {
         build_info: &mut BuildInfo,
         chunker: Option<chunk::Chunker>,
         multiword_tagger: Option<MultiwordTagger>,
-        sentencizer: srx::Rules,
+        sentencizer: crate::tokenizer::sentences::SentenceSplitter,
         lang_options: TokenizerLangOptions,
     ) -> Result<Self, Error> {
         let rules = super::parse_structure::read_disambiguation_rules(path);
