@@ -8,6 +8,7 @@
 //! Nodes are finished in the same order as in the original automaton, so reading creates exactly the same bytes.
 
 use super::automaton::{write_node, Automaton, Node, END};
+use serde::{Deserialize, Serialize};
 
 /// The probability of a one is a number of this many bits.
 const PRECISION: u32 = 16;
@@ -116,7 +117,7 @@ struct Predictor<const CONTEXTS: usize> {
 }
 
 /// Probabilities adapt to at least 1 / `MAX_USES` of the last bits.
-const MAX_USES: u32 = 120;
+const MAX_USES: u32 = 60;
 
 impl<const CONTEXTS: usize> Predictor<CONTEXTS> {
     /// `size` is the number of slots for each context (a power of two), `sets` the number of sets of weights.
@@ -166,46 +167,62 @@ struct Tables {
     rates: Vec<u32>,
 }
 
-/// How often each known node was the target of an edge, as a tree of sums.
+/// How often each known node was the target of an edge, as a tree of sums. Each known node also counts once.
 struct Targets {
-    sums: Vec<u32>,
-    leaves: usize,
+    uses: Vec<u32>,
+    /// The number of known nodes
+    known: usize,
+    /// The number of levels of the tree
+    levels: u32,
+    /// The weight of all known nodes
+    total: u32,
 }
 
-/// The weight of one use, compared to that of a node which was only used once
+/// The weight of one use, compared to a node which was not used again
 const USE_WEIGHT: u32 = 24;
 
 impl Targets {
     fn new(nodes: usize) -> Self {
         let leaves = nodes.next_power_of_two();
-        Targets { sums: vec![0; 2 * leaves], leaves }
+        Targets { uses: vec![0; leaves], known: 0, levels: leaves.trailing_zeros(), total: 0 }
     }
 
-    fn add(&mut self, node: usize, weight: u32) {
-        let mut index = node + self.leaves;
-        while index > 0 {
-            self.sums[index] += weight;
-            index /= 2;
-        }
+    /// Adds the next node.
+    fn add(&mut self) {
+        self.known += 1;
+        self.total += 1;
     }
 
-    fn code(&self, coder: &mut Coder, node: usize) -> usize {
+    /// Codes the number of a known node.
+    fn code(&mut self, coder: &mut Coder, node: usize) -> usize {
+        // the tree has the uses of the right half of each part, so one step only needs one of them
         let mut index = 1;
-        let mut level = self.leaves / 2;
-        while level > 0 {
-            let right = self.sums[2 * index + 1];
+        let mut start = 0;
+        let mut total = self.total;
+        for level in (0..self.levels).rev() {
+            let half = 1 << level;
+            let middle = start + half;
+            let known = self.known.saturating_sub(middle).min(half) as u32;
+            let right = known + self.uses[index];
             let is_right = if right == 0 {
                 false
-            } else if right == self.sums[index] {
+            } else if right == total {
                 true
             } else {
-                let probability = ((right as u64) << PRECISION) / self.sums[index] as u64;
-                coder.code(node & level != 0, (probability as u32).max(1).min((1 << PRECISION) - 1))
+                let probability = ((right as u64) << PRECISION) / total as u64;
+                coder.code(node & half != 0, (probability as u32).max(1).min((1 << PRECISION) - 1))
             };
+            if is_right {
+                self.uses[index] += USE_WEIGHT;
+                start = middle;
+                total = right;
+            } else {
+                total -= right;
+            }
             index = 2 * index + is_right as usize;
-            level /= 2;
         }
-        index - self.leaves
+        self.total += USE_WEIGHT;
+        start
     }
 }
 
@@ -221,7 +238,38 @@ fn hash(path: Path, length: u32) -> u32 {
 /// Numbers of labels which decide what a likely known target is
 const TARGET_CONTEXTS: [u32; 4] = [6, 4, 3, 2];
 
+/// Number of sets of weights for the labels
+const LABEL_SETS: usize = 256;
+
+/// The code of a label by its rank, after a one. Frequent labels have short codes, so there are fewer bits to predict:
+/// "0" and three bits, "10" and three bits, "110" and four bits, or "111" and eight bits.
+fn code(rank: usize) -> u32 {
+    let rank = rank as u32;
+    match rank {
+        0..=7 => 0b1_0 << 3 | rank,
+        8..=15 => 0b1_10 << 3 | (rank - 8),
+        16..=31 => 0b1_110 << 4 | (rank - 16),
+        _ => 0b1_111 << 8 | rank,
+    }
+}
+
+/// The rank for a complete code
+fn rank(code: u32) -> Option<usize> {
+    let rank = match code {
+        0b1_0_000..=0b1_0_111 => code & 7,
+        0b1_10_000..=0b1_10_111 => 8 + (code & 7),
+        0b1_110_0000..=0b1_110_1111 => 16 + (code & 15),
+        0b1_111_0000_0000..=0b1_111_1111_1111 => code & 255,
+        _ => return None,
+    };
+    Some(rank as usize)
+}
+
 struct Packer<'a> {
+    /// The labels, frequent ones first
+    label_order: &'a [u8],
+    /// The code of each label
+    codes: [u32; 256],
     coder: Coder<'a>,
     tables: Tables,
     labels: Predictor<6>,
@@ -235,21 +283,29 @@ struct Packer<'a> {
     positions: Vec<u32>,
     /// The automaton in its usual form
     bytes: Vec<u8>,
+    /// The edges of the nodes which are not finished yet
+    edges: Vec<(u8, u32)>,
 }
 
 impl<'a> Packer<'a> {
-    fn new(coder: Coder<'a>, nodes: usize) -> Self {
-        // small automata do not need large tables
-        let size = (nodes * 4).next_power_of_two().max(1 << 10).min(1 << 22);
+    fn new(coder: Coder<'a>, label_order: &'a [u8], nodes: usize) -> Self {
+        // small automata do not need large tables, and larger ones would hardly be better, but slower
+        let size = (nodes * 4).next_power_of_two().max(1 << 10).min(1 << 18);
         let mut targets = Targets::new(nodes + 1);
-        targets.add(0, 1);
+        targets.add();
+        let mut codes = [0; 256];
+        for (rank, label) in label_order.iter().enumerate() {
+            codes[*label as usize] = code(rank);
+        }
         Packer {
+            label_order,
+            codes,
             coder,
             tables: Tables {
                 logits: logits(),
                 rates: (0..=MAX_USES).map(|uses| (1 << 17) / (2 * uses + 3)).collect(),
             },
-            labels: Predictor::new(size, 256),
+            labels: Predictor::new(size, LABEL_SETS),
             last_edges: Predictor::new(size / 4, 4),
             known_nodes: Predictor::new(size / 4, 2),
             guesses: Predictor::new(size / 4, TARGET_CONTEXTS.len()),
@@ -257,53 +313,67 @@ impl<'a> Packer<'a> {
             targets,
             positions: Vec::with_capacity(nodes),
             bytes: Vec::new(),
+            edges: Vec::new(),
         }
     }
 
     /// Writes the node and the ones after it, or reads them if there is none. Returns the position.
     fn node(&mut self, mut source: Option<Node>, path: Path) -> u32 {
-        let mut edges = Vec::new();
+        let first = self.edges.len();
         let mut previous = 0;
         loop {
             let edge = source.as_mut().and_then(|node| node.next_edge());
             let (label, target, is_last) = edge.unwrap_or((0, END, false));
-            let label = self.label(label, path, previous, edges.len());
+            let label = self.label(label, path, previous, self.edges.len() - first);
             let path = path << 8 | label as u64;
-            let is_last = self.is_last(is_last, path, edges.len());
+            let is_last = self.is_last(is_last, path, self.edges.len() - first);
             let target = self.target(source, target, path, is_last);
-            edges.push((label, target));
+            self.edges.push((label, target));
             previous = label;
             if is_last {
                 break;
             }
         }
         let position = self.bytes.len() as u32;
-        write_node(&mut self.bytes, &edges);
+        write_node(&mut self.bytes, &self.edges[first..]);
+        self.edges.truncate(first);
         self.positions.push(position);
-        self.targets.add(self.positions.len(), 1);
+        self.targets.add();
         position
     }
 
     fn label(&mut self, label: u8, path: Path, previous: u8, index: usize) -> u8 {
         let later = (index > 0) as u32;
         let before = previous as u32 | later << 8;
-        // each context has 256 slots next to each other for the bits of the label
-        let slots = |hash: u32| hash.wrapping_mul(0x9E37_79B1) << 8;
-        let contexts = [
-            slots(before),
-            slots(hash(path, 1) ^ before),
-            slots(hash(path, 2) ^ before),
-            slots(hash(path, 3) ^ before),
-            slots(hash(path, 3) ^ later),
-            slots(hash(path, 5) ^ before),
+        let mut contexts = [
+            before,
+            hash(path, 1) ^ before,
+            hash(path, 2) ^ before,
+            hash(path, 3) ^ before,
+            hash(path, 3) ^ later << 9,
+            hash(path, 5) ^ before,
         ];
-        let mut bits = 1;
-        for shift in (0..8).rev() {
-            let bit = label >> shift & 1 == 1;
-            let bit = self.labels.code(&mut self.coder, &self.tables, &contexts, bits, bits, bit);
-            bits = bits << 1 | bit as usize;
+        let code = self.codes[label as usize];
+        // the bits which are known, after a one
+        let mut known = 1;
+        for i in 0.. {
+            // the slots for four bits are next to each other, so they are loaded at once
+            if i % 4 == 0 {
+                for context in &mut contexts {
+                    *context = context.wrapping_add(known).wrapping_mul(0x9E37_79B1).rotate_left(16) & !15;
+                }
+            }
+            let offset = known & ((1 << (i % 4)) - 1) | 1 << (i % 4);
+            let set = known as usize % LABEL_SETS;
+            // the code is after a one, too
+            let bit = code >> (30 - code.leading_zeros()).saturating_sub(i) & 1 == 1;
+            let bit = self.labels.code(&mut self.coder, &self.tables, &contexts, offset as usize, set, bit);
+            known = known << 1 | bit as u32;
+            if let Some(rank) = rank(known) {
+                return self.label_order[rank];
+            }
         }
-        bits as u8
+        unreachable!()
     }
 
     fn is_last(&mut self, is_last: bool, path: Path, index: usize) -> bool {
@@ -360,7 +430,6 @@ impl<'a> Packer<'a> {
             _ => self.positions.binary_search(&target).map_or(0, |node| node + 1),
         };
         let node = self.targets.code(&mut self.coder, node);
-        self.targets.add(node, USE_WEIGHT);
         match node {
             0 => END,
             _ => self.positions[node - 1],
@@ -368,31 +437,50 @@ impl<'a> Packer<'a> {
     }
 }
 
-/// Packs an automaton with this number of nodes.
-pub(super) fn pack(automaton: &Automaton, nodes: usize) -> Vec<u8> {
-    let root = match automaton.root() {
-        Some(root) => root,
-        None => return Vec::new(),
-    };
-    let coder = Coder::Writer { bytes: Vec::new(), low: 0, high: u32::MAX };
-    let mut packer = Packer::new(coder, nodes);
-    packer.node(Some(root), 0);
-    match packer.coder {
-        Coder::Writer { mut bytes, high, .. } => {
-            bytes.extend(&high.to_be_bytes());
-            bytes
+/// An automaton in the compact form
+#[derive(Serialize, Deserialize)]
+pub(super) struct PackedAutomaton {
+    nodes: u32,
+    /// All labels, frequent ones first
+    #[serde(with = "serde_bytes")]
+    label_order: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    pub(super) bytes: Vec<u8>,
+}
+
+impl From<Automaton> for PackedAutomaton {
+    fn from(automaton: Automaton) -> Self {
+        let mut nodes = 0;
+        let mut counts = [0; 256];
+        automaton.for_each_edge(|label, is_last| {
+            counts[label as usize] += 1;
+            nodes += is_last as u32;
+        });
+        let mut label_order: Vec<u8> = (0..=255).filter(|label| counts[*label as usize] > 0).collect();
+        label_order.sort_by_key(|label| std::cmp::Reverse(counts[*label as usize]));
+
+        let mut bytes = Vec::new();
+        if let Some(root) = automaton.root() {
+            let coder = Coder::Writer { bytes: Vec::new(), low: 0, high: u32::MAX };
+            let mut packer = Packer::new(coder, &label_order, nodes as usize);
+            packer.node(Some(root), 0);
+            if let Coder::Writer { bytes: written, high, .. } = packer.coder {
+                bytes = written;
+                bytes.extend(&high.to_be_bytes());
+            }
         }
-        Coder::Reader { .. } => unreachable!(),
+        PackedAutomaton { nodes, label_order, bytes }
     }
 }
 
-/// Returns the bytes of the automaton and the position of its root.
-pub(super) fn unpack(packed: &[u8], nodes: usize) -> (Vec<u8>, u32) {
-    if nodes == 0 {
-        return Default::default();
+impl From<PackedAutomaton> for Automaton {
+    fn from(packed: PackedAutomaton) -> Self {
+        if packed.nodes == 0 {
+            return Automaton::default();
+        }
+        let mut packer = Packer::new(Coder::reader(&packed.bytes), &packed.label_order, packed.nodes as usize);
+        let root = packer.node(None, 0);
+        packer.bytes.shrink_to_fit();
+        Automaton { bytes: packer.bytes, root }
     }
-    let mut packer = Packer::new(Coder::reader(packed), nodes);
-    let root = packer.node(None, 0);
-    packer.bytes.shrink_to_fit();
-    (packer.bytes, root)
 }

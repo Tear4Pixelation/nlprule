@@ -3,7 +3,7 @@
 //! Equal endings of the strings are stored only once, so related entries take very little space. In contrast to the
 //! `fst` crate, which only finds equal endings in a cache of limited size, the automaton is always minimal, which makes a
 //! big difference for dictionaries. It is searched as the bytes which are described here, and
-//! stored in files in an even smaller form, see [packed_automaton].
+//! stored in files in an even smaller form, see [PackedAutomaton].
 //!
 //! ## Format
 //!
@@ -12,38 +12,57 @@
 //! the distance from the target to this node, and in the lowest bit whether this is the last edge of the node.
 //! The distance zero stands for the end of an entry. No entry can be the start of another entry.
 
-use super::packed_automaton;
+use super::packed_automaton::PackedAutomaton;
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
-#[serde(from = "PackedAutomaton", into = "PackedAutomaton")]
+#[serde(from = "StoredAutomaton", into = "StoredAutomaton")]
 pub(crate) struct Automaton {
-    bytes: Vec<u8>,
-    root: u32,
+    pub(super) bytes: Vec<u8>,
+    pub(super) root: u32,
 }
 
-/// How an automaton is stored in a file, see [packed_automaton].
+/// How an automaton is stored in a file.
 #[derive(Serialize, Deserialize)]
-struct PackedAutomaton {
-    nodes: u32,
-    #[serde(with = "serde_bytes")]
-    bytes: Vec<u8>,
+enum StoredAutomaton {
+    Packed(PackedAutomaton),
+    /// Loads much faster, but takes more than twice the space
+    Plain {
+        #[serde(with = "serde_bytes")]
+        bytes: Vec<u8>,
+        root: u32,
+    },
 }
 
-impl From<Automaton> for PackedAutomaton {
+thread_local! {
+    static IS_PLAIN: Cell<bool> = Cell::new(false);
+}
+
+/// Runs the function, during which automata are serialized without packing them.
+pub(crate) fn without_packing<T>(function: impl FnOnce() -> T) -> T {
+    let before = IS_PLAIN.with(|is_plain| is_plain.replace(true));
+    let result = function();
+    IS_PLAIN.with(|is_plain| is_plain.set(before));
+    result
+}
+
+impl From<Automaton> for StoredAutomaton {
     fn from(automaton: Automaton) -> Self {
-        let nodes = automaton.node_count();
-        PackedAutomaton {
-            nodes: nodes as u32,
-            bytes: packed_automaton::pack(&automaton, nodes),
+        if IS_PLAIN.with(|is_plain| is_plain.get()) {
+            StoredAutomaton::Plain { bytes: automaton.bytes, root: automaton.root }
+        } else {
+            StoredAutomaton::Packed(automaton.into())
         }
     }
 }
 
-impl From<PackedAutomaton> for Automaton {
-    fn from(packed: PackedAutomaton) -> Self {
-        let (bytes, root) = packed_automaton::unpack(&packed.bytes, packed.nodes as usize);
-        Automaton { bytes, root }
+impl From<StoredAutomaton> for Automaton {
+    fn from(stored: StoredAutomaton) -> Self {
+        match stored {
+            StoredAutomaton::Packed(packed) => packed.into(),
+            StoredAutomaton::Plain { bytes, root } => Automaton { bytes, root },
+        }
     }
 }
 
@@ -154,19 +173,16 @@ impl Automaton {
         self.bytes.is_empty()
     }
 
-    fn node_count(&self) -> usize {
-        let mut position = 0;
-        let mut count = 0;
-        while position < self.bytes.len() {
-            // the number after the label ends with the first byte below 0x80
-            let mut is_last = false;
-            while !is_last {
-                is_last = self.bytes[position + 1] & 1 == 1;
-                position += 2 + self.bytes[position + 1..].iter().take_while(|byte| **byte >= 0x80).count();
+    /// Calls the function with the label of each edge, and whether it is the last one of its node.
+    pub(super) fn for_each_edge(&self, mut visit: impl FnMut(u8, bool)) {
+        let mut bytes = self.bytes.iter();
+        while let (Some(label), Some(number)) = (bytes.next(), bytes.next()) {
+            visit(*label, number & 1 == 1);
+            // the number ends with the first byte below 0x80
+            if *number >= 0x80 {
+                bytes.find(|byte| **byte < 0x80);
             }
-            count += 1;
         }
-        count
     }
 
     /// The first node, if there are any entries.
@@ -182,7 +198,6 @@ impl Automaton {
     }
 }
 
-#[cfg(any(feature = "compile", test))]
 pub(crate) mod build {
     use super::{write_node, Automaton, END};
     use std::collections::HashMap;
@@ -346,6 +361,22 @@ mod tests {
         assert_eq!(found, entries);
         assert!(root.follow(b"ab").is_some());
         assert!(root.follow(b"bb").is_none() && root.follow(b"abc00").is_none());
+    }
+
+    /// Prints the packed size and the time to unpack the files in `AUTOMATA` (the root as four bytes, then the nodes).
+    #[test]
+    #[ignore]
+    fn packed_size() {
+        for path in std::env::var("AUTOMATA").unwrap().split_whitespace() {
+            let data = std::fs::read(path).unwrap();
+            let root = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+            let packed = PackedAutomaton::from(Automaton { bytes: data[4..].to_vec(), root });
+            let size = packed.bytes.len();
+            let started = std::time::Instant::now();
+            let unpacked = Automaton::from(packed);
+            println!("{} {} -> {} in {:?}", path, data.len(), size, started.elapsed());
+            assert!(unpacked.bytes == data[4..]);
+        }
     }
 
     #[test]

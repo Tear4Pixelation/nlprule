@@ -1,6 +1,6 @@
 //! Dictionaries stored as [Automaton].
 
-use super::automaton::{Automaton, Node};
+use super::automaton::{build::Builder, Automaton, Node};
 use serde::{Deserialize, Serialize};
 
 /// Separates the key from the value. Does not occur in keys.
@@ -12,6 +12,27 @@ const SEPARATOR: u8 = 0;
 pub(crate) struct Dictionary(Automaton);
 
 impl Dictionary {
+    /// Builds a dictionary from pairs of key and value, in any order.
+    pub fn new(entries: impl IntoIterator<Item = (String, Vec<u8>)>) -> Self {
+        let mut entries: Vec<Vec<u8>> = entries
+            .into_iter()
+            .map(|(key, value)| {
+                let mut entry = key.into_bytes();
+                entry.push(SEPARATOR);
+                entry.extend(value);
+                entry
+            })
+            .collect();
+        entries.sort_unstable();
+        entries.dedup();
+
+        let mut builder = Builder::default();
+        for entry in entries {
+            builder.insert(&entry);
+        }
+        Dictionary(builder.finish())
+    }
+
     /// Whether there are no entries.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
@@ -192,7 +213,7 @@ const THREE_BYTES: u8 = 255;
 #[cfg(any(feature = "compile", test))]
 mod build {
     use super::*;
-    use crate::utils::automaton::build::{Builder, FastHashMap};
+    use crate::utils::automaton::build::FastHashMap;
     use rayon::prelude::*;
     use std::{collections::HashSet, convert::TryFrom};
 
@@ -261,27 +282,6 @@ mod build {
     }
 
     impl Dictionary {
-        /// Builds a dictionary from pairs of key and value, in any order.
-        pub fn new(entries: impl IntoIterator<Item = (String, Vec<u8>)>) -> Self {
-            let mut entries: Vec<Vec<u8>> = entries
-                .into_iter()
-                .map(|(key, value)| {
-                    let mut entry = key.into_bytes();
-                    entry.push(SEPARATOR);
-                    entry.extend(value);
-                    entry
-                })
-                .collect();
-            entries.sort_unstable();
-            entries.dedup();
-
-            let mut builder = Builder::default();
-            for entry in entries {
-                builder.insert(&entry);
-            }
-            Dictionary(builder.finish())
-        }
-
         /// Builds a dictionary from pairs in ascending order of the bytes of the keys.
         pub fn from_sorted<'a>(entries: impl Iterator<Item = (&'a str, Vec<u8>)>) -> Self {
             let mut builder = Builder::default();

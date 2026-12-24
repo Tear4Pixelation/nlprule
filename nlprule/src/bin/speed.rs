@@ -15,6 +15,15 @@ fn main() {
     let rules = Rules::with_lang(&args[2], &args[3]).unwrap();
     println!("load: {:?}", start.elapsed());
 
+    let (mut tokenizer_bytes, mut rules_bytes) = (Vec::new(), Vec::new());
+    tokenizer.to_writer_unpacked(&mut tokenizer_bytes).unwrap();
+    rules.to_writer_unpacked(&mut rules_bytes).unwrap();
+    let start = Instant::now();
+    Tokenizer::from_reader(&*tokenizer_bytes).unwrap();
+    Rules::from_reader(&*rules_bytes).unwrap();
+    let size = tokenizer_bytes.len() + rules_bytes.len();
+    println!("load unpacked: {:?}, {} bytes", start.elapsed(), size);
+
     let text = std::fs::read_to_string(&args[4]).unwrap();
     let lines: Vec<&str> = text.lines().collect();
     // the first run compiles the regexes

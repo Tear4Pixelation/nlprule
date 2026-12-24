@@ -259,6 +259,12 @@ impl Rules {
         codec::write(writer, self)
     }
 
+    /// Serializes this rules set without packing the dictionaries. The file is about twice as large, but loads many times
+    /// faster, so it is a good way to store a downloaded file for the next start.
+    pub fn to_writer_unpacked<W: Write>(&self, writer: W) -> Result<(), Error> {
+        crate::utils::automaton::without_packing(|| codec::write(writer, self))
+    }
+
     /// All rules ordered by priority.
     pub fn rules(&self) -> &[Rule] {
         &self.rules

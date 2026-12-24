@@ -19,7 +19,7 @@ use std::{
 use crate::Error;
 
 /// The first bytes of each file, changed with every incompatible change of the format.
-const MAGIC: &[u8; 8] = b"NLPRULE1";
+const MAGIC: &[u8; 8] = b"NLPRULE2";
 
 #[derive(Default)]
 struct WritePool {

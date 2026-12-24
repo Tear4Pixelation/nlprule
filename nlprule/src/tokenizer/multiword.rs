@@ -2,6 +2,7 @@
 //! A port of `MultiWordChunker` of [LanguageTool](https://languagetool.org) (LGPL 2.1 or later).
 
 use crate::types::*;
+use crate::utils::dictionary::Dictionary;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
@@ -69,6 +70,7 @@ impl MultiwordOptions {
 
 /// Phrases, sorted by their lowercase form
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "StoredList", into = "StoredList")]
 pub(crate) struct MultiwordList {
     text: String,
     /// The end of each phrase in the text
@@ -77,6 +79,75 @@ pub(crate) struct MultiwordList {
     tags: Vec<u16>,
     tag_names: Vec<String>,
     options: MultiwordOptions,
+}
+
+/// How a list is stored in a file: as a dictionary, which takes less space than the text.
+#[derive(Serialize, Deserialize)]
+struct StoredList {
+    /// Lowercase phrase -> its number among those with this form (one byte), the index of its tag (two bytes) and the
+    /// phrase, which is empty if each word starts with an uppercase letter, and "=" if it is lowercase
+    phrases: Dictionary,
+    tag_names: Vec<String>,
+    options: MultiwordOptions,
+}
+
+/// Ends the phrase in a value of [StoredList]
+const PHRASE_END: u8 = 0;
+
+fn stored_phrase<'p>(phrase: &'p str, lowercase: &str) -> &'p str {
+    if phrase == lowercase {
+        "="
+    } else if phrase == title_case(lowercase, |_| false) {
+        ""
+    } else {
+        phrase
+    }
+}
+
+impl From<MultiwordList> for StoredList {
+    fn from(list: MultiwordList) -> Self {
+        let mut last = String::new();
+        let mut number = 0;
+        let entries = (0..list.ends.len()).map(|index| {
+            let phrase = list.phrase(index);
+            let key: String = lowercase(phrase).collect();
+            number = if key == last { number + 1 } else { 0 };
+            last = key.clone();
+            let mut value = vec![number];
+            value.extend(&list.tags[index].to_be_bytes());
+            value.extend(stored_phrase(phrase, &key).bytes());
+            value.push(PHRASE_END);
+            (key, value)
+        });
+        StoredList {
+            phrases: Dictionary::new(entries.collect::<Vec<_>>()),
+            tag_names: list.tag_names,
+            options: list.options,
+        }
+    }
+}
+
+impl From<StoredList> for MultiwordList {
+    fn from(stored: StoredList) -> Self {
+        let mut list = MultiwordList {
+            text: String::new(),
+            ends: Vec::new(),
+            tags: Vec::new(),
+            tag_names: stored.tag_names,
+            options: stored.options,
+        };
+        stored.phrases.for_each_entry("", |key, value| {
+            match &value[3..value.len() - 1] {
+                b"=" => list.text.push_str(key),
+                b"" => list.text.push_str(&title_case(key, |_| false)),
+                phrase => list.text.push_str(std::str::from_utf8(phrase).expect("phrases are valid UTF-8")),
+            }
+            list.ends.push(list.text.len() as u32);
+            list.tags.push(u16::from_be_bytes([value[1], value[2]]));
+            true
+        });
+        list
+    }
 }
 
 fn lowercase(text: &str) -> impl Iterator<Item = char> + '_ {
