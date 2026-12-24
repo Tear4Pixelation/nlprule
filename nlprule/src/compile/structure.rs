@@ -1710,6 +1710,7 @@ pub fn extract_regex_rule_defs(raw_xml: &str) -> Vec<crate::rule::regex_rule::Re
             suggestions,
             message,
             enabled,
+            mark: regexp.attribute("mark").and_then(|mark| mark.parse().ok()).unwrap_or(0),
         })
     }
 

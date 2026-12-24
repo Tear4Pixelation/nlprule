@@ -20,6 +20,8 @@ pub struct RegexRuleDef {
     pub suggestions: Vec<Vec<RegexSugPart>>,
     pub message: String,
     pub enabled: bool,
+    /// The group which is reported, 0 for the whole match.
+    pub mark: usize,
 }
 
 /// One part of a `<suggestion>` element.
@@ -77,6 +79,8 @@ impl RegexRuleDef {
                         } => {
                             let source_text = group_text(*group);
                             if let Some(c) = regex.captures(&source_text) {
+                                let found = c.get(0).expect("0th capture group exists");
+                                rendered.push_str(&source_text[..found.start()]);
                                 for part in replace {
                                     match part {
                                         ReplacePart::Lit(s) => rendered.push_str(s),
@@ -87,22 +91,33 @@ impl RegexRuleDef {
                                         ),
                                     }
                                 }
+                                rendered.push_str(&source_text[found.end()..]);
+                            } else {
+                                rendered.push_str(&source_text);
                             }
                         }
                     }
                 }
+                // LanguageTool keeps the uppercase letter at the start of a sentence
+                if whole.start() == 0 && text.starts_with(char::is_uppercase) {
+                    rendered = crate::utils::apply_to_first(&rendered, |first| first.to_uppercase().collect());
+                }
                 replacements.push(rendered);
             }
 
-            let char_start = text[..whole.start()].chars().count();
+            let marked = match caps.get(self.mark) {
+                Some(marked) => marked,
+                None => continue,
+            };
+            let char_start = text[..marked.start()].chars().count();
             let span = Span::from_positions(
                 Position {
-                    byte: whole.start(),
+                    byte: marked.start(),
                     char: char_start,
                 },
                 Position {
-                    byte: whole.end(),
-                    char: char_start + whole.as_str().chars().count(),
+                    byte: marked.end(),
+                    char: char_start + marked.as_str().chars().count(),
                 },
             )
             .rshift(offset);
