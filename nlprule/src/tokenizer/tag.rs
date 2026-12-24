@@ -236,7 +236,7 @@ pub(crate) enum AddLower {
     Never,
 }
 
-struct RawTagIter<'a> {
+pub(super) struct RawTagIter<'a> {
     tagger: &'a Tagger,
     readings: std::vec::IntoIter<(String, PosIdInt)>,
 }
@@ -376,7 +376,7 @@ pub struct Tagger {
 impl Tagger {
     /// Looks up the given word in the dictionary and returns
     /// corresponding [WordData].
-    fn get_raw(&self, word: &str) -> RawTagIter {
+    pub(super) fn get_raw(&self, word: &str) -> RawTagIter {
         let readings: Vec<_> = self
             .readings
             .get(word)
