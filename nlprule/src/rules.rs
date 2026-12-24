@@ -1,7 +1,7 @@
 //! Sets of grammatical error correction rules.
 
 use crate::types::*;
-use crate::utils::parallelism::MaybeParallelRefIterator;
+use crate::utils::{codec, parallelism::MaybeParallelRefIterator};
 use crate::{rule::id::Selector, rule::MatchSentence, rule::Rule, tokenizer::Tokenizer, Error};
 use fs_err::File;
 use serde::{Deserialize, Serialize};
@@ -186,7 +186,7 @@ impl Rules {
     /// - If the file content can not be deserialized to a rules set.
     pub fn new<P: AsRef<Path>>(p: P) -> Result<Self, Error> {
         let reader = BufReader::new(File::open(p.as_ref())?);
-        let mut rules: Rules = bincode::deserialize_from(reader)?;
+        let mut rules: Rules = codec::read(reader)?;
         // A/B switch for the unifier element-filter restriction (LT Unifier
         // parity commit): strip at load to measure its effect per language.
         if std::env::var("NLPRULE_NO_UNIFIER_FILTER").is_ok() {
@@ -206,24 +206,17 @@ impl Rules {
     pub fn with_lang<P: AsRef<Path>>(p: P, lang: &str) -> Result<Self, Error> {
         let mut rules = Self::new(p)?;
         rules.builtin_lang = Some(lang.to_string());
-        // dictionaries without case conversion (pl: encoder=none) need
-        // exact-case lookups — see SpellerDict::case_sensitive
-        if lang == "pl" {
-            if let Some(speller) = rules.filter_data.speller.as_mut() {
-                speller.case_sensitive = true;
-            }
-        }
         Ok(rules)
     }
 
     /// Creates a new rules set from a reader.
     pub fn from_reader<R: Read>(reader: R) -> Result<Self, Error> {
-        Ok(bincode::deserialize_from(reader)?)
+        codec::read(reader)
     }
 
     /// Serializes this rules set to a writer.
     pub fn to_writer<W: Write>(&self, writer: W) -> Result<(), Error> {
-        Ok(bincode::serialize_into(writer, &self)?)
+        codec::write(writer, self)
     }
 
     /// All rules ordered by priority.
@@ -240,6 +233,13 @@ impl Rules {
     /// The shared filter data (speller, multitoken tables, ...) if any.
     pub fn filter_data(&self) -> &crate::rule::filter_data::FilterData {
         &self.filter_data
+    }
+
+    #[allow(dead_code)] // used in compile module
+    pub(crate) fn remove_examples(&mut self) {
+        for rule in &mut self.rules {
+            rule.examples = Vec::new();
+        }
     }
 
     /// All rules ordered by priority (mutable).

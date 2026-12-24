@@ -326,23 +326,6 @@ fn wordlist(text: &'static str) -> Vec<&'static str> {
         .collect()
 }
 
-macro_rules! spelling_lists {
-    ($lang:literal, $file:literal) => {
-        static_ref! {
-            Vec<&'static str> = wordlist(include_str!(concat!("./speller_data/", $lang, "/", $file)))
-        }
-    };
-    ($lang:literal, $file:literal, $($rest:literal),+) => {
-        static_ref! {
-            Vec<&'static str> = wordlist(concat!(
-                include_str!(concat!("./speller_data/", $lang, "/", $file)),
-                "\n",
-                $(include_str!(concat!("./speller_data/", $lang, "/", $rest)), "\n"),+
-            ))
-        }
-    };
-}
-
 // include_str with a trailing "\n" appended so concatenated files don't bleed
 // their last word together; `wordlist` strips it again via line splitting.
 macro_rules! static_ref {
@@ -355,10 +338,6 @@ macro_rules! static_ref {
 struct SpellingRuleConfig {
     id: &'static str,
     latin_script: bool,
-    /// wordsToBeIgnored: ignore.txt + spelling.txt + spelling_custom.txt
-    ignore: &'static [&'static str],
-    /// wordsToBeProhibited: prohibit.txt + prohibit_custom.txt
-    prohibit: &'static [&'static str],
 }
 
 /// Rule id the WORD_REPEAT family emits for a language (LT renames it
@@ -519,69 +498,45 @@ fn spelling_config(lang: &str) -> Option<SpellingRuleConfig> {
         "es" => SpellingRuleConfig {
             id: "MORFOLOGIK_RULE_ES",
             latin_script: true,
-            ignore: spelling_lists!("es", "ignore.txt", "spelling.txt", "replace_words.txt", "corpus_extra.txt"),
-            prohibit: spelling_lists!("es", "prohibit.txt"),
         },
         "ca" => SpellingRuleConfig {
             id: "MORFOLOGIK_RULE_CA_ES",
             latin_script: true,
-            ignore: spelling_lists!("ca", "ignore.txt", "replace_words.txt"),
-            prohibit: spelling_lists!("ca", "prohibit.txt"),
         },
         "fr" => SpellingRuleConfig {
             id: "FR_SPELLING_RULE",
             latin_script: true,
-            ignore: spelling_lists!("fr", "ignore.txt", "spelling.txt", "spelling_custom.txt", "replace_words.txt"),
-            prohibit: spelling_lists!("fr", "prohibit.txt"),
         },
         "nl" => SpellingRuleConfig {
             id: "MORFOLOGIK_RULE_NL_NL",
             latin_script: true,
-            ignore: spelling_lists!("nl", "corpus_extra.txt"),
-            prohibit: &[],
         },
-        // de: GermanSpellerRule (fires as GERMAN_SPELLER_RULE with
-        // language=de-DE; the generic "de" code does not run it). The
-        // wordlist fuses the de_DE.dict dump with LT's ignore/spelling/
-        // spelling_merged/added lists, and unknown words are accepted when
-        // they decompose into known parts (German compounds).
-        // LT quirk: the German speller runs under the specific code de-DE
-        // only (language=de does NOT run it); the port mirrors that gate.
-        "de-DE" => SpellingRuleConfig {
+        // de: unknown words are accepted when they decompose into known parts
+        "de" => SpellingRuleConfig {
             id: "GERMAN_SPELLER_RULE",
             latin_script: true,
-            ignore: &[],
-            prohibit: &[],
         },
         // it: Morfologik it_IT dictionary + hunspell ignore/spelling lists
         // (the local LT 6.5 fires MORFOLOGIK_RULE_IT_IT)
         "it" => SpellingRuleConfig {
             id: "MORFOLOGIK_RULE_IT_IT",
             latin_script: true,
-            ignore: spelling_lists!("it", "ignore.txt"),
-            prohibit: &[],
         },
         // ga: Morfologik ga_IE dictionary (local LT fires MORFOLOGIK_RULE_GA_IE)
         "ga" => SpellingRuleConfig {
             id: "MORFOLOGIK_RULE_GA_IE",
             latin_script: true,
-            ignore: &[],
-            prohibit: &[],
         },
         // br: Morfologik br_FR dictionary (local LT fires MORFOLOGIK_RULE_BR_FR)
         "br" => SpellingRuleConfig {
             id: "MORFOLOGIK_RULE_BR_FR",
             latin_script: true,
-            ignore: spelling_lists!("br", "corpus_extra.txt"),
-            prohibit: &[],
         },
         // gl: Galician speller with the generic HunspellRule id
         // (local LT fires HUNSPELL_RULE for gl)
         "gl" => SpellingRuleConfig {
             id: "HUNSPELL_RULE",
             latin_script: true,
-            ignore: spelling_lists!("gl", "table_words.txt", "corpus_extra.txt"),
-            prohibit: &[],
         },
         // spellers that fire in the local LT 6.5 corpus measurement
         // (wordlists dumped from their morfologik/hunspell dictionaries)
@@ -589,94 +544,58 @@ fn spelling_config(lang: &str) -> Option<SpellingRuleConfig> {
         "eo" => SpellingRuleConfig {
             id: "HUNSPELL_RULE",
             latin_script: true,
-            ignore: &[],
-            prohibit: &[],
         },
         "crh" => SpellingRuleConfig {
             id: "MORFOLOGIK_RULE_CRH_UA",
             latin_script: true,
-            ignore: &[],
-            prohibit: &[],
         },
         "ro" => SpellingRuleConfig {
             id: "MORFOLOGIK_RULE_RO_RO",
             latin_script: true,
-            ignore: &[],
-            prohibit: &[],
         },
         "tl" => SpellingRuleConfig {
             id: "MORFOLOGIK_RULE_TL",
             latin_script: true,
-            ignore: &[],
-            prohibit: &[],
         },
         "el" => SpellingRuleConfig {
             id: "MORFOLOGIK_RULE_EL_GR",
             latin_script: false,
-            ignore: &[],
-            prohibit: &[],
         },
         "sk" => SpellingRuleConfig {
             id: "MORFOLOGIK_RULE_SK_SK",
             latin_script: true,
-            ignore: &[],
-            prohibit: &[],
         },
         "sl" => SpellingRuleConfig {
             id: "MORFOLOGIK_RULE_SL_SI",
             latin_script: true,
-            ignore: &[],
-            prohibit: &[],
         },
         "ast" => SpellingRuleConfig {
             id: "MORFOLOGIK_RULE_AST",
             latin_script: true,
-            ignore: &[],
-            prohibit: &[],
         },
         "be" => SpellingRuleConfig {
             id: "MORFOLOGIK_RULE_BE_BY",
             latin_script: false,
-            ignore: spelling_lists!("be", "replace_words.txt", "corpus_extra.txt"),
-            prohibit: &[],
         },
         "ar" => SpellingRuleConfig {
             id: "HUNSPELL_RULE_AR",
             latin_script: false,
-            ignore: spelling_lists!("ar", "ignore.txt", "spelling.txt", "spelling_custom.txt", "corpus_extra.txt"),
-            prohibit: spelling_lists!("ar", "prohibit.txt", "prohibit_custom.txt"),
         },
         "en" => SpellingRuleConfig {
             id: "MORFOLOGIK_RULE_EN_US",
             latin_script: true,
-            ignore: spelling_lists!(
-                "en",
-                "ignore.txt",
-                "spelling.txt",
-                "corpus_extra.txt",
-                "spelling_custom.txt",
-                "spelling_en-US.txt",
-                "replace_words.txt"
-            ),
-            prohibit: spelling_lists!("en", "prohibit.txt", "prohibit_custom.txt"),
         },
         "pt" => SpellingRuleConfig {
             id: "MORFOLOGIK_RULE_PT",
             latin_script: true,
-            ignore: spelling_lists!("pt", "replace_words.txt"),
-            prohibit: &[],
         },
         "ru" => SpellingRuleConfig {
             id: "MORFOLOGIK_RULE_RU_RU",
             latin_script: false,
-            ignore: spelling_lists!("ru", "ignore.txt", "spelling.txt", "replace_words.txt"),
-            prohibit: spelling_lists!("ru", "prohibit.txt"),
         },
         "uk" => SpellingRuleConfig {
             id: "MORFOLOGIK_RULE_UK_UA",
             latin_script: false,
-            ignore: spelling_lists!("uk", "ignore.txt", "spelling.txt", "replace_words.txt"),
-            prohibit: &[],
         },
         // MorfologikPolishSpellerRule: pl/hunspell/pl_PL.dict + ignore/
         // spelling/prohibit lists; compound-adjective suppression
@@ -684,16 +603,12 @@ fn spelling_config(lang: &str) -> Option<SpellingRuleConfig> {
         "pl" => SpellingRuleConfig {
             id: "MORFOLOGIK_RULE_PL_PL",
             latin_script: true,
-            ignore: spelling_lists!("pl", "ignore.txt", "spelling.txt", "replace_words.txt"),
-            prohibit: spelling_lists!("pl", "prohibit.txt"),
         },
         // LT's KhmerHunspellRule: generic id, khmer script, hunspell
         // km_KH dictionary as the accepted-words wordlist
         "km" => SpellingRuleConfig {
             id: "HUNSPELL_RULE",
             latin_script: false,
-            ignore: spelling_lists!("km", "ignore.txt"),
-            prohibit: &[],
         },
         _ => return None,
     })
@@ -717,93 +632,32 @@ fn spelling_ignored(word: &str, config: &SpellingRuleConfig) -> bool {
     if word.chars().any(|c| c.is_ascii_digit()) {
         return true;
     }
-    let is_ignored = |w: &str| config.ignore.contains(&w);
-    if word.ends_with('.') && !is_ignored(word) {
-        return is_ignored(word.strip_suffix('.').unwrap_or(word));
-    }
-    is_ignored(word)
+    false
 }
 
-/// German compound acceptance: `Bundesbildungsministerin` style words not
-/// present as-is in the dictionary are correct when they decompose into
-/// dictionary parts. Hyphenated compounds need every segment known; plain
-/// compounds use a greedy left-longest split (min 3 chars per part).
-fn german_compound_known(word: &str, speller: &crate::rule::filter_data::SpellerDict) -> bool {
-    if word.contains('-') {
-        // whole compound first ("E-Mail", "Kfz-Versicherung")
-        if speller.is_known(word) || speller.is_known(&word.to_lowercase()) {
-            return true;
-        }
-        // segments must be known; a short unknown segment is accepted when
-        // joined with a neighbour it forms a dictionary word ("E-Mail")
-        let segs: Vec<&str> = word
-            .split('-')
-            .map(|s| s.trim_end_matches('.'))
-            .collect();
-        let known = |s: &str| speller.is_known(s) || speller.is_known(&s.to_lowercase());
-        let mut ok = true;
-        for seg in &segs {
-            if known(seg) {
-                continue;
-            }
-            let joined = segs.iter().any(|other| {
-                other != seg && (known(&format!("{}-{}", seg, other)) || known(&format!("{}-{}", other, seg)))
-            });
-            if !joined {
-                ok = false;
-                break;
-            }
-        }
-        return ok;
-    }
-    // German Fugenelemente: the dict form of a compound head may carry a
-    // linker suffix ("Enddefekt" = "Ende" + "defekt")
-    fn head_ok(head: &str, speller: &crate::rule::filter_data::SpellerDict) -> bool {
-        let lower = head.to_lowercase();
-        if speller.is_known(head) || speller.is_known(&lower) {
-            return true;
-        }
-        for linker in ["e", "en", "n", "s", "es"] {
-            let mut joined = String::with_capacity(lower.len() + linker.len());
-            joined.push_str(&lower);
-            joined.push_str(linker);
-            if speller.is_known(&joined) {
-                return true;
-            }
-        }
-        false
-    }
-    fn decompose(w: &str, speller: &crate::rule::filter_data::SpellerDict, depth: u8) -> bool {
-        if depth == 0 || w.chars().count() < 6 {
-            return false;
-        }
-        // greedy left-longest: try the longest dictionary prefix first
-        let mut split_points: Vec<usize> = Vec::new();
-        for (i, _) in w.char_indices().skip(2) {
-            if i + 3 <= w.len() {
-                split_points.push(i);
-            }
-        }
-        split_points.reverse();
-        for i in split_points {
-            let head = &w[..i];
-            let tail = &w[i..];
-            if tail.chars().count() < 3 {
-                continue;
-            }
-            if head_ok(head, speller)
-                && (speller.is_known(tail) || speller.is_known(&tail.to_lowercase()))
-            {
-                return true;
-            }
-            if head_ok(head, speller) && decompose(tail, speller, depth - 1) {
-                return true;
-            }
-        }
-        false
-    }
-    decompose(word, speller, 4)
+/// Whether each part of a German word with hyphens is known.
+fn german_parts_known(word: &str, speller: &crate::rule::filter_data::SpellerDict) -> bool {
+    let parts: Vec<&str> = word.split('-').collect();
+    // the first letter of any part can be in uppercase: "In-den-Tag-hinein-Leben"
+    parts.len() > 1
+        && parts.iter().all(|part| {
+            // single letters as in "E-Mail" and "x-beliebig"
+            part.chars().count() == 1
+                || part.chars().all(|char| char.is_ascii_digit())
+                || is_all_uppercase(part)
+                || speller.is_known(part.trim_end_matches('.'))
+        })
 }
+
+fn is_all_uppercase(word: &str) -> bool {
+    word.chars().any(char::is_alphabetic) && !word.chars().any(char::is_lowercase)
+}
+
+/// Whether there is an uppercase letter after a lowercase letter, as in "LaTeX".
+fn is_camel_case(word: &str) -> bool {
+    word.chars().zip(word.chars().skip(1)).any(|(first, second)| first.is_lowercase() && second.is_uppercase())
+}
+
 
 fn is_latin(c: char) -> bool {
     // approximate Java's \p{script=latin}
@@ -887,10 +741,10 @@ pub(crate) fn morfologik_spelling(
             }
             for (bs, be, cs, ce) in runs {
                 let run = &word[bs..be];
-                let prohibited = config.prohibit.contains(&run);
+                let prohibited = speller.is_prohibited(run);
                 let known = speller.is_known(run);
                 // HunspellRule.isMisspelled: (!spell && !ignoreWord) || isProhibited
-                if !prohibited && (known || config.ignore.contains(&run)) {
+                if !prohibited && known {
                     continue;
                 }
                 out.push(Suggestion::new(
@@ -954,7 +808,7 @@ pub(crate) fn morfologik_spelling(
             word.to_string()
         };
         let word = word.as_str();
-        let prohibited = config.prohibit.contains(&word);
+        let prohibited = speller.is_prohibited(word);
         if speller.is_known(word) && !prohibited {
             continue;
         }
@@ -963,7 +817,14 @@ pub(crate) fn morfologik_spelling(
         // left-longest split with >=2 known parts of >=3 chars each.
         if config.id == "GERMAN_SPELLER_RULE"
             && !prohibited
-            && german_compound_known(word, speller)
+            && (german_parts_known(word, speller) || idx == 0 && speller.is_known(&word.to_lowercase()))
+        {
+            continue;
+        }
+        // default options of Morfologik's `Speller`, which the dictionaries for nl and pt disable
+        if !prohibited
+            && !matches!(lang, "nl" | "pt")
+            && (is_all_uppercase(word) || is_camel_case(word))
         {
             continue;
         }
@@ -991,8 +852,8 @@ pub(crate) fn morfologik_spelling(
             1
         };
         let mut replacements: Vec<String> = Vec::new();
-        for candidate in speller.find_similar(word, max_distance) {
-            if config.prohibit.contains(&candidate.as_str()) {
+        for candidate in speller.suggest(word, max_distance) {
+            if speller.is_prohibited(&candidate) {
                 continue;
             }
             if !replacements.contains(&candidate) {

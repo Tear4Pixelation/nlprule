@@ -836,9 +836,9 @@ fn post_filter_is_known(replacement: &str, tagger: &Tagger) -> bool {
     }
 
     parts.iter().all(|part| {
-        tagger.id_word((*part).into()).1.is_some()
-            || tagger.id_word(part.to_lowercase().into()).1.is_some()
-            || tagger.id_word(part.to_uppercase().into()).1.is_some()
+        tagger.is_known(part)
+            || tagger.is_known(&part.to_lowercase())
+            || tagger.is_known(&part.to_uppercase())
     })
 }
 
@@ -2007,71 +2007,52 @@ mod multitoken {
         let mut weighted: Vec<(usize, String)> = Vec::new();
 
         let no_spaces_key = normalized.replace(' ', "");
-        if let Some(candidates) = suggester.no_spaces.get(&no_spaces_key) {
-            if stop_searching(candidates, original_word) {
-                return Vec::new();
+        let mut stop = false;
+        suggester.for_each_similar(&normalized, |key, candidates| {
+            if key.chars().filter(|char| *char != ' ').eq(no_spaces_key.chars()) {
+                weighted.extend(candidates.iter().map(|candidate| (0, candidate.clone())));
+                stop = stop || stop_searching(candidates, original_word);
             }
-            for candidate in candidates {
-                weighted.push((0, candidate.clone()));
-            }
+            !stop
+        });
+        if stop {
+            return Vec::new();
         }
 
         if weighted.is_empty() {
-            let first_char = normalized.chars().next().unwrap_or(' ');
-            if let Some(bucket) = suggester.by_char.get(&first_char) {
-                for (normalized_candidate, candidates) in bucket {
-                    if stop_searching(candidates, original_word) {
-                        return Vec::new();
-                    }
-                    if normalized_candidate.len().abs_diff(word.len()) > MAX_LENGTH_DIFF {
-                        continue;
-                    }
-                    let candidate_parts: Vec<&str> =
-                        normalized_candidate.split(' ').collect();
-                    let word_parts: Vec<&str> = normalized.split(' ').collect();
-                    let distances = distances_per_word(&candidate_parts, &word_parts);
-                    let total: usize = distances.iter().sum();
-                    if total < 1 {
-                        for c in candidates {
-                            weighted.push((0, c.clone()));
-                        }
-                        if weighted.len() == 2 {
-                            break;
-                        }
-                        continue;
-                    }
-                    if normalized_candidate.chars().count() < 7 {
-                        continue;
-                    }
-                    let mut exceeds = false;
-                    for (i, &d) in distances.iter().enumerate() {
-                        let max_d = if word_parts
-                            .get(i)
-                            .map(|w| w.chars().count() > 5)
-                            .unwrap_or(false)
-                            && candidate_parts
-                                .get(i)
-                                .map(|c| c.chars().count() > 4)
-                                .unwrap_or(false)
-                        {
-                            2
-                        } else {
-                            1
-                        };
-                        if d > max_d {
-                            exceeds = true;
-                            break;
-                        }
-                    }
-                    if exceeds {
-                        continue;
-                    }
-                    if total <= max_edit_distance(normalized_candidate, &normalized) {
-                        for c in candidates {
-                            weighted.push((total, c.clone()));
-                        }
-                    }
+            let word_parts: Vec<&str> = normalized.split(' ').collect();
+            suggester.for_each_similar(&normalized, |key, candidates| {
+                if stop_searching(candidates, original_word) {
+                    stop = true;
+                    return false;
                 }
+                if key.len().abs_diff(word.len()) > MAX_LENGTH_DIFF {
+                    return true;
+                }
+                let candidate_parts: Vec<&str> = key.split(' ').collect();
+                let distances = distances_per_word(&candidate_parts, &word_parts);
+                let total: usize = distances.iter().sum();
+                if total < 1 {
+                    weighted.extend(candidates.iter().map(|candidate| (0, candidate.clone())));
+                    return weighted.len() != 2;
+                }
+                if key.chars().count() < 7 {
+                    return true;
+                }
+                let is_longer = |parts: &[&str], i: usize, length: usize| {
+                    parts.get(i).map_or(false, |part| part.chars().count() > length)
+                };
+                let exceeds = distances.iter().enumerate().any(|(i, distance)| {
+                    let is_long = is_longer(&word_parts, i, 5) && is_longer(&candidate_parts, i, 4);
+                    *distance > if is_long { 2 } else { 1 }
+                });
+                if !exceeds && total <= max_edit_distance(key, &normalized) {
+                    weighted.extend(candidates.iter().map(|candidate| (total, candidate.clone())));
+                }
+                true
+            });
+            if stop {
+                return Vec::new();
             }
         }
 

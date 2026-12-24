@@ -16,6 +16,9 @@ pub struct BuildOptions {
     pub tokenizer_out: PathBuf,
     #[clap(long, parse(from_os_str))]
     pub rules_out: PathBuf,
+    /// Include the examples of the rules, which are needed by the `test` binaries.
+    #[clap(long)]
+    pub keep_examples: bool,
 }
 
 fn main() -> Result<(), Error> {
@@ -25,5 +28,5 @@ fn main() -> Result<(), Error> {
     let tokenizer_sink = BufWriter::new(fs::File::create(&opts.tokenizer_out)?);
     let rules_sink = BufWriter::new(fs::File::create(&opts.rules_out)?);
 
-    compile(opts.build_dir, rules_sink, tokenizer_sink)
+    compile(opts.build_dir, opts.keep_examples, rules_sink, tokenizer_sink)
 }

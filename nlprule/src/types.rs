@@ -23,12 +23,12 @@ pub mod owned {
 
     #[derive(Debug, Serialize, Deserialize, Hash, Eq, PartialEq, Clone)]
     /// See [super::WordId].
-    pub struct WordId(pub(crate) String, pub(crate) Option<WordIdInt>);
+    pub struct WordId(pub(crate) String);
 
     impl WordId {
         /// Gets this ID as a reference ID.
         pub fn as_ref_id(&self) -> super::WordId {
-            super::WordId(self.0.as_str().into(), self.1)
+            super::WordId(self.0.as_str().into(), None)
         }
     }
 

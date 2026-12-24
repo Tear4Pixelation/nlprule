@@ -3,11 +3,13 @@
 //! `BaseSynthesizer` / `ManualSynthesizer` (Morfologik-based lookup with
 //! manual additions and removals).
 //!
-//! Storage is compact: a single FST maps `lemma|POS` keys to rows of interned
-//! form strings, so multi-million-entry dictionaries (Portuguese has ~17M)
-//! stay at a size comparable to the original Morfologik FST.
+//! The forms are stored as [Inflections], so multi-million-entry dictionaries
+//! (Portuguese has ~17M) stay small.
 
-use crate::utils::regex::Regex;
+use crate::utils::{
+    dictionary::Inflections,
+    regex::Regex,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -31,14 +33,9 @@ impl Default for SynthesizerKind {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Synthesizer {
-    /// Serialized `fst::Map` mapping `lemma|POS` (sorted) to a value:
-    /// * even values (>= 2) encode a single form: `(value - 2) / 2` into `strings`
-    /// * odd values encode an extended row: `(value - 1) / 2` into `rows`
-    map_bytes: Vec<u8>,
-    /// Extended rows (keys with more than one form): row index -> form string indices.
-    rows: Vec<Vec<u32>>,
-    /// Interned form strings.
-    strings: Vec<String>,
+    /// Lemma -> forms with the index of their POS tag
+    forms: Inflections,
+    tags: Vec<String>,
     /// (lemma, pos tag) -> manually added forms (`added.txt`)
     manual: HashMap<(String, String), Vec<String>>,
     /// (lemma, pos tag) -> forms to remove (`removed.txt`, `do-not-synthesize.txt`)
@@ -49,9 +46,8 @@ pub struct Synthesizer {
 impl Synthesizer {
     pub(crate) fn new(kind: SynthesizerKind) -> Self {
         Synthesizer {
-            map_bytes: Vec::new(),
-            rows: Vec::new(),
-            strings: Vec::new(),
+            forms: Inflections::default(),
+            tags: Vec::new(),
             manual: HashMap::new(),
             removed: HashMap::new(),
             kind,
@@ -70,33 +66,18 @@ impl Synthesizer {
         self.removed.entry((lemma, pos)).or_default().push(form);
     }
 
-    fn map(&self) -> fst::Map<&[u8]> {
-        fst::Map::new(&self.map_bytes[..]).expect("synthesizer FST must be valid")
-    }
-
-    fn value_forms(&self, value: u64) -> Vec<String> {
-        if value % 2 == 0 {
-            // single form encoded directly in the value
-            vec![self.strings[((value - 2) / 2) as usize].clone()]
-        } else {
-            // extended row
-            self.rows[((value - 1) / 2) as usize]
-                .iter()
-                .map(|i| self.strings[*i as usize].clone())
-                .collect()
-        }
-    }
-
     /// Lookup all inflected forms of `lemma` with POS tag `pos`.
     /// Mirrors `BaseSynthesizer.lookup`.
     pub fn lookup(&self, lemma: &str, pos: &str) -> Vec<String> {
         let mut results = Vec::new();
 
-        let key = format!("{}|{}", lemma, pos);
-        if !self.map_bytes.is_empty() {
-            if let Some(value) = self.map().get(&key) {
-                results = self.value_forms(value);
-            }
+        if let Some(tag) = self.tags.iter().position(|tag| tag == pos) {
+            let forms = self.forms.get(lemma);
+            results.extend(
+                forms
+                    .filter(|(_, form_tag)| *form_tag as usize == tag)
+                    .map(|(form, _)| form),
+            );
         }
 
         if let Some(manual_forms) = self.manual.get(&(lemma.to_string(), pos.to_string())) {
@@ -169,27 +150,18 @@ impl Synthesizer {
     }
 
     fn synthesize_regex_base(&self, lemma: &str, pos_regex: &Regex) -> Vec<String> {
-        use fst::{IntoStreamer, Streamer};
-
         let mut results = Vec::new();
 
-        // stream all keys with the prefix "lemma|"
-        let prefix = format!("{}|", lemma);
-        let map = self.map();
-        let mut stream = map
-            .range()
-            .ge(prefix.as_bytes())
-            .into_stream();
-
-        while let Some((key, row)) = stream.next() {
-            let key = String::from_utf8_lossy(key);
-            if !key.starts_with(&prefix) {
-                break;
-            }
-
-            let pos = &key[prefix.len()..];
-            if pos_regex.is_match(pos) {
-                results.extend(self.value_forms(row));
+        // the forms of a tag are next to each other
+        let mut last_match = None;
+        for (form, tag) in self.forms.get(lemma) {
+            let is_match = match last_match {
+                Some((last_tag, is_match)) if last_tag == tag => is_match,
+                _ => pos_regex.is_match(&self.tags[tag as usize]),
+            };
+            last_match = Some((tag, is_match));
+            if is_match {
+                results.push(form);
             }
         }
 
@@ -235,7 +207,7 @@ impl Synthesizer {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.map_bytes.is_empty()
+        self.forms.is_empty()
     }
 }
 
@@ -253,92 +225,34 @@ mod build {
         manual: &[std::path::PathBuf],
         kind: SynthesizerKind,
     ) -> Synthesizer {
-        use std::collections::HashMap;
+        use std::convert::TryFrom;
         use std::io::{BufRead, BufReader};
 
         let mut synthesizer = Synthesizer::new(kind);
 
-        // interned strings
-        let mut string_ids: HashMap<String, u32> = HashMap::new();
-
-        // build the FST streaming over the sorted dump
         if let Ok(file) = std::fs::File::open(synth_dump) {
-            let reader = BufReader::new(file);
-
-            let mut map_builder = fst::MapBuilder::memory();
-            let mut rows: Vec<Vec<u32>> = Vec::new();
-            let mut strings: Vec<String> = Vec::new();
-            // consecutive identical keys are merged (multi-form rows are rare)
-            let mut current_key: Option<(String, Vec<u32>)> = None;
-
-            macro_rules! flush_current {
-                () => {
-                    if let Some((key, form_ids)) = current_key.take() {
-                        let value = if form_ids.len() == 1 {
-                            // encode the single form directly in the FST value
-                            form_ids[0] as u64 * 2 + 2
-                        } else {
-                            rows.push(form_ids.clone());
-                            // odd values mark an extended row
-                            rows.len() as u64 * 2 - 1
-                        };
-                        map_builder
-                            .insert(key.as_str(), value)
-                            .expect("keys must be sorted");
-                    }
-                };
-            }
-
-            for line in reader.lines() {
-                let line = match line {
-                    Ok(line) => line,
-                    Err(_) => continue,
-                };
-                if line.is_empty() {
-                    continue;
-                }
-
-                let mut parts = line.splitn(2, '\t');
-                let key = parts.next().unwrap_or("");
-                let form = match parts.next() {
-                    Some(form) => form,
+            let mut tag_ids: HashMap<String, u16> = HashMap::new();
+            let mut forms: HashMap<String, Vec<(String, u16)>> = HashMap::new();
+            for line in BufReader::new(file).lines().flatten() {
+                // the lemma can contain `|`, the tag can not
+                let (lemma, tag, form) = match line
+                    .split_once('\t')
+                    .and_then(|(key, form)| Some((key.rsplit_once('|')?, form)))
+                {
+                    Some(((lemma, tag), form)) => (lemma, tag, form),
                     None => continue,
                 };
-                if key.is_empty() || !key.contains('|') {
-                    continue;
+                let next_id = u16::try_from(tag_ids.len()).expect("there are less than 65536 tags");
+                let tag_id = *tag_ids.entry(tag.to_string()).or_insert(next_id);
+                if next_id == tag_id {
+                    synthesizer.tags.push(tag.to_string());
                 }
-
-                let form_id = match string_ids.get(form) {
-                    Some(id) => *id,
-                    None => {
-                        let id = strings.len() as u32;
-                        strings.push(form.to_string());
-                        string_ids.insert(form.to_string(), id);
-                        id
-                    }
-                };
-
-                match &mut current_key {
-                    Some((current, form_ids)) if current == key => {
-                        form_ids.push(form_id);
-                    }
-                    _ => {
-                        flush_current!();
-                        current_key = Some((key.to_string(), vec![form_id]));
-                    }
-                }
+                forms
+                    .entry(lemma.to_string())
+                    .or_default()
+                    .push((form.to_string(), tag_id));
             }
-            flush_current!();
-
-            log::info!(
-                "Synthesizer FST: {} extended rows, {} forms",
-                rows.len(),
-                strings.len()
-            );
-
-            synthesizer.map_bytes = map_builder.into_inner().expect("FST must be buildable");
-            synthesizer.rows = rows;
-            synthesizer.strings = strings;
+            synthesizer.forms = Inflections::new(forms);
         }
 
         for path in manual {

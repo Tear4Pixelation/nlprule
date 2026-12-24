@@ -2,7 +2,12 @@ use std::{ops::Range, sync::Arc};
 
 use super::{structure, Error};
 use crate::{tokenizer::tag::Tagger, types::*};
-use crate::{utils, utils::regex::Regex};
+use crate::utils::{
+    self,
+    codec::{IntSet, Shared},
+    dictionary::Dictionary,
+    regex::Regex,
+};
 use lazy_static::lazy_static;
 use serde::{Deserialize, Serialize};
 
@@ -22,10 +27,11 @@ fn max_matches() -> usize {
     20
 }
 
+/// The words matched by each regex, as indices of the word list. Only used to speed up further compilations.
 #[derive(Serialize, Deserialize, Debug)]
 pub(crate) struct RegexCache {
-    cache: DefaultHashMap<u64, Option<DefaultHashSet<WordIdInt>>>,
-    // this is compared with the hash of the word store of the tagger
+    cache: DefaultHashMap<u64, Option<Vec<u32>>>,
+    // this is compared with the hash of the word list
     word_hash: u64,
 }
 
@@ -41,54 +47,93 @@ impl RegexCache {
         &self.word_hash
     }
 
-    pub(crate) fn get(&self, key: &u64) -> Option<&Option<DefaultHashSet<WordIdInt>>> {
+    pub(crate) fn get(&self, key: &u64) -> Option<&Option<Vec<u32>>> {
         self.cache.get(key)
     }
 
-    pub(crate) fn insert(&mut self, key: u64, value: Option<DefaultHashSet<WordIdInt>>) {
+    pub(crate) fn insert(&mut self, key: u64, value: Option<Vec<u32>>) {
         self.cache.insert(key, value);
     }
 }
 
 pub(crate) struct BuildInfo {
     tagger: Arc<Tagger>,
+    /// All known words, sorted.
+    words: Vec<String>,
+    word_indices: Vec<u32>,
+    /// lowercased word -> indices of all words which only differ in their case
+    casings: DefaultHashMap<String, Vec<u32>>,
+    /// index of a word -> its ID, for the words in any [IntSet] so far
+    ids: DefaultHashMap<u32, WordIdInt>,
     regex_cache: RegexCache,
     synthesizer: Option<Arc<crate::rule::synthesizer::Synthesizer>>,
     lang: String,
-    /// lowercased word -> all casings in the word store
-    casings: DefaultHashMap<String, Vec<(String, WordIdInt)>>,
 }
 
 impl BuildInfo {
-    pub fn new(tagger: Arc<Tagger>, regex_cache: RegexCache) -> Self {
-        let mut casings: DefaultHashMap<String, Vec<(String, WordIdInt)>> = DefaultHashMap::default();
-        for (word, id) in tagger.word_store().iter() {
+    pub fn new(tagger: Arc<Tagger>, words: Vec<String>, regex_cache: RegexCache) -> Self {
+        let word_indices: Vec<_> = (0..words.len() as u32).collect();
+        let mut casings: DefaultHashMap<String, Vec<u32>> = DefaultHashMap::default();
+        for index in &word_indices {
             casings
-                .entry(word.to_lowercase())
+                .entry(words[*index as usize].to_lowercase())
                 .or_default()
-                .push((word.clone(), *id));
+                .push(*index);
         }
+        let mut ids = DefaultHashMap::default();
+        assert!(words[0].is_empty());
+        ids.insert(0, WordIdInt::EMPTY);
 
         BuildInfo {
-            casings,
             tagger,
+            words,
+            word_indices,
+            casings,
+            ids,
             regex_cache,
             synthesizer: None,
             lang: String::new(),
         }
     }
 
-    /// All words in the word store which are equal to the lowercased word, ignoring the case.
-    pub fn words_ignoring_case(&self, lower: &str) -> &[(String, WordIdInt)] {
+    /// The word with this index.
+    pub fn word(&self, index: u32) -> &str {
+        &self.words[index as usize]
+    }
+
+    /// The indices of all words.
+    pub fn word_indices(&self) -> &[u32] {
+        &self.word_indices
+    }
+
+    /// Indices of all words which are equal to the lowercased word, ignoring the case.
+    pub fn words_ignoring_case(&self, lower: &str) -> &[u32] {
         self.casings.get(lower).map_or(&[], |words| words.as_slice())
     }
 
-    pub fn set_lang(&mut self, lang: String) {
-        self.lang = lang;
+    /// Converts indices to IDs. Words get their ID when they are first used.
+    pub fn assign_ids(&mut self, indices: &[u32]) -> IntSet {
+        let ids = &mut self.ids;
+        indices
+            .iter()
+            .map(|index| {
+                let next_id = WordIdInt::from_value_unchecked(ids.len() as u32);
+                ids.entry(*index).or_insert(next_id).value()
+            })
+            .collect()
     }
 
-    pub fn lang(&self) -> &str {
-        &self.lang
+    /// The IDs of all words after everything is built, see [Tagger::word_ids].
+    pub fn word_ids(&self) -> Dictionary {
+        let words = self.word_indices.iter().zip(&self.words);
+        Dictionary::new(words.filter(|(_, word)| !word.is_empty()).filter_map(|(index, word)| {
+            let id = match self.ids.get(index) {
+                Some(id) => *id,
+                None if self.tagger.readings.contains(word) => return None,
+                None => WordIdInt::IN_NO_SET,
+            };
+            Some((word.clone(), id.to_bytes().to_vec()))
+        }))
     }
 
     pub fn tagger(&self) -> &Arc<Tagger> {
@@ -97,6 +142,14 @@ impl BuildInfo {
 
     pub fn mut_regex_cache(&mut self) -> &mut RegexCache {
         &mut self.regex_cache
+    }
+
+    pub fn set_lang(&mut self, lang: String) {
+        self.lang = lang;
+    }
+
+    pub fn lang(&self) -> &str {
+        &self.lang
     }
 
     pub fn set_synthesizer(&mut self, synthesizer: Option<Arc<crate::rule::synthesizer::Synthesizer>>) {
@@ -786,7 +839,7 @@ fn parse_antipatterns(
     antipatterns: Option<Vec<structure::Pattern>>,
     unifications: &Option<Vec<structure::Unification>>,
     info: &mut BuildInfo,
-) -> Result<Vec<crate::rule::engine::AntiPattern>, Error> {
+) -> Result<Vec<Shared<AntiPattern>>, Error> {
     let mut out = Vec::new();
     for pattern in antipatterns.into_iter().flatten() {
         let unify_filters = parse_features(&pattern, unifications, info);
@@ -801,10 +854,10 @@ fn parse_antipatterns(
                 filters: unify_filters,
             })
         };
-        out.push(crate::rule::engine::AntiPattern {
+        out.push(Shared::new(AntiPattern {
             composition,
             unification,
-        });
+        }));
     }
     Ok(out)
 }
@@ -963,12 +1016,9 @@ impl Rule {
                 };
                 let mark = regex.mark.map_or(Ok(0), |x| x.parse())?;
                 let regex = Regex::from_java_regex(&regex.text, false, case_sensitive)?;
-                let id_to_idx: DefaultHashMap<GraphId, usize> = (0..regex.captures_len() + 1)
-                    .enumerate()
-                    // the IDs in a regex rule are just the same as indices
-                    .map(|(key, value)| (GraphId(key), value))
-                    .collect();
-                Ok((Engine::Text(regex.into(), id_to_idx), mark, mark))
+                // the IDs in a regex rule are just the same as indices
+                let id_to_idx = GraphIndices((0..regex.captures_len() + 1).collect());
+                Ok((Engine::Text(Shared::new(regex), id_to_idx), mark, mark))
             }
         }?;
 

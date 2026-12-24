@@ -94,6 +94,9 @@ pub enum Error {
     /// (De)serialization error. Can have occured during deserialization or during serialization.
     #[error(transparent)]
     Serialization(#[from] bincode::Error),
+    /// The file was not written by this version of nlprule.
+    #[error("not a file of this version of nlprule")]
+    Format,
     #[error(transparent)]
     IdError(#[from] rule::id::Error),
 }

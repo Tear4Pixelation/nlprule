@@ -62,7 +62,7 @@ impl BuildFilePaths {
             grammar_path: p.join("grammar.xml"),
             multiword_tag_path: p.join("tags/multiwords.txt"),
             common_words_path: p.join("common.txt"),
-            regex_cache_path: p.join("regex_cache.bin"),
+            regex_cache_path: p.join("regex_words.bin"),
             srx_path: p.join("segment.srx"),
             synth_dump_path: p.join("tags/synth.dump"),
             do_not_synthesize_path: p.join("tags/do-not-synthesize.txt"),
@@ -105,8 +105,11 @@ pub enum Error {
 }
 
 /// Compiles the binaries from a build directory.
+///
+/// The examples of the rules are only needed to test the rules, so they are only included if requested.
 pub fn compile(
     build_dir: impl AsRef<Path>,
+    keep_examples: bool,
     rules_dest: impl io::Write,
     tokenizer_dest: impl io::Write,
 ) -> Result<(), Error> {
@@ -140,7 +143,7 @@ pub fn compile(
         })?;
 
     info!("Creating tagger.");
-    let tagger = Tagger::from_dumps(
+    let (tagger, words) = Tagger::from_dumps(
         &paths.tag_paths,
         &paths.tag_remove_paths,
         &common_words,
@@ -148,9 +151,7 @@ pub fn compile(
     )?;
 
     let mut hasher = DefaultHasher::default();
-    let mut word_store = tagger.word_store().iter().collect::<Vec<_>>();
-    word_store.sort_by(|a, b| a.1.cmp(b.1));
-    word_store.hash(&mut hasher);
+    words.hash(&mut hasher);
     let word_store_hash = hasher.finish();
 
     let regex_cache = if let Ok(file) = File::open(&paths.regex_cache_path) {
@@ -173,7 +174,7 @@ pub fn compile(
         RegexCache::new(word_store_hash)
     };
 
-    let mut build_info = BuildInfo::new(Arc::new(tagger), regex_cache);
+    let mut build_info = BuildInfo::new(Arc::new(tagger), words, regex_cache);
     build_info.set_lang(lang_code.clone());
 
     // auxiliary data for the ported Java rule filters
@@ -229,7 +230,7 @@ pub fn compile(
     };
 
     info!("Creating tokenizer.");
-    let tokenizer = Tokenizer::from_xml(
+    let mut tokenizer = Tokenizer::from_xml(
         &paths.disambiguation_path,
         &mut build_info,
         chunker,
@@ -237,12 +238,20 @@ pub fn compile(
         srx::SRX::from_str(&fs::read_to_string(&paths.srx_path)?)?.language_rules(lang_code.clone()),
         tokenizer_lang_options,
     )?;
-    tokenizer.to_writer(tokenizer_dest)?;
-
     build_info.set_lang(lang_code.clone());
     info!("Creating grammar rules.");
-    let rules = Rules::from_xml(&paths.grammar_path, &mut build_info, rules_lang_options, filter_data);
+    let mut rules = Rules::from_xml(&paths.grammar_path, &mut build_info, rules_lang_options, filter_data);
+    if !keep_examples {
+        rules.remove_examples();
+        tokenizer.remove_examples();
+    }
     rules.to_writer(rules_dest)?;
+
+    // the words get their IDs while the rules are built
+    let mut tagger = (**build_info.tagger()).clone();
+    tagger.word_ids = build_info.word_ids();
+    tokenizer.set_tagger(Arc::new(tagger));
+    tokenizer.to_writer(tokenizer_dest)?;
 
     // we need to write the regex cache after building the rules, otherwise it isn't fully populated
     let f = BufWriter::new(File::create(&paths.regex_cache_path)?);
@@ -268,70 +277,21 @@ fn build_filter_data(
     // speller word list -> FST
     if paths.speller_wordlist_path.exists() {
         let text = fs::read_to_string(&paths.speller_wordlist_path).unwrap_or_default();
-        let mut forms: Vec<String> = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            if seen.insert(line.to_string()) {
-                forms.push(line.to_string());
-            }
-        }
-
-        // optional frequency table (morfologik's 0..=25 rank per form)
-        let mut freq_by_form: HashMap<String, u8> = HashMap::new();
-        let freq_path = paths.speller_wordlist_path.with_file_name("freq.txt");
-        if freq_path.exists() {
-            if let Ok(text) = fs::read_to_string(&freq_path) {
-                for line in text.lines() {
-                    let mut it = line.splitn(2, '\t');
-                    let form = it.next().unwrap_or("").trim();
-                    let freq: u8 = it.next().unwrap_or("0").trim().parse().unwrap_or(0);
-                    if !form.is_empty() {
-                        freq_by_form.insert(form.to_string(), freq.min(25));
-                    }
-                }
-            }
-        }
-
-        // sorted key -> (index << 5) | frequency. Dictionaries without
-        // case conversion (pl: encoder=none) keep original-case keys
-        let case_sensitive = matches!(lang_code, "pl");
-        let mut keyed: Vec<(String, usize, u8)> = forms
-            .iter()
-            .enumerate()
-            .map(|(i, f)| {
-                (
-                    if case_sensitive {
-                        f.clone()
-                    } else {
-                        f.to_lowercase()
-                    },
-                    i,
-                    freq_by_form.get(f).copied().unwrap_or(0),
-                )
-            })
-            .collect();
-        keyed.sort_by(|a, b| a.0.cmp(&b.0));
-        keyed.dedup_by(|a, b| a.0 == b.0);
-
-        let mut builder = fst::MapBuilder::memory();
-        for (key, idx, freq) in keyed {
-            let _ = builder.insert(key.as_bytes(), ((idx as u64) << 5) | freq as u64);
-        }
-        data.speller = Some(SpellerDict {
-            map_bytes: builder.into_inner().unwrap_or_default(),
-            forms,
-            case_sensitive: false,
+        // word, tab, frequency (0..=25 like in Morfologik)
+        let words = text.lines().filter_map(|line| {
+            let (word, frequency) = line.split_once('\t')?;
+            Some((word, frequency.parse().ok()?))
         });
+        let mut speller = SpellerDict::new(words, lang_code == "de");
+        let prohibited = fs::read_to_string(paths.speller_wordlist_path.with_file_name("prohibit.txt"));
+        speller.prohibit(prohibited.unwrap_or_default().lines());
+        data.speller = Some(speller);
     }
 
     // multitoken suggestion list
     if paths.multitoken_list_path.exists() {
         let text = fs::read_to_string(&paths.multitoken_list_path).unwrap_or_default();
-        let mut suggester = MultitokenSuggester::default();
+        let mut entries = Vec::new();
         for line in text.lines() {
             let line = line.split('#').next().unwrap_or("").trim().to_string();
             if line.is_empty() {
@@ -342,21 +302,9 @@ fn build_filter_data(
                 // one-token suggestions are provided by other rules
                 continue;
             }
-            let first_char = key.chars().next().unwrap_or(' ');
-            suggester
-                .by_char
-                .entry(first_char)
-                .or_default()
-                .entry(key.clone())
-                .or_default()
-                .push(line.clone());
-            suggester
-                .no_spaces
-                .entry(key.replace(' ', ""))
-                .or_default()
-                .push(line);
+            entries.push((key, line));
         }
-        data.multitoken = Some(suggester);
+        data.multitoken = Some(MultitokenSuggester::new(&entries));
     }
 
     // confusion pairs: wrong;correct;POSTAG

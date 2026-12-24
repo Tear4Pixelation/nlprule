@@ -1,5 +1,8 @@
 use lazy_static::lazy_static;
 
+pub(crate) mod automaton;
+pub mod codec;
+pub(crate) mod dictionary;
 pub mod parallelism;
 pub mod regex;
 

@@ -1,11 +1,14 @@
 use crate::{
     types::*,
-    utils::regex::{CaptureMatches, Regex},
+    utils::{
+        codec::Shared,
+        regex::{CaptureMatches, Regex},
+    },
 };
 use serde::{Deserialize, Serialize};
 pub mod composition;
 
-use composition::{Composition, GraphId, Group, MatchGraph, MatchSentence};
+use composition::{Composition, GraphId, GraphIndices, Group, MatchGraph, MatchSentence};
 
 /// An antipattern with an optional unification constraint (LT allows
 /// `<unify>` inside `<antipattern>`).
@@ -18,7 +21,7 @@ pub struct AntiPattern {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct TokenEngine {
     pub(crate) composition: Composition,
-    pub(crate) antipatterns: Vec<AntiPattern>,
+    pub(crate) antipatterns: Vec<Shared<AntiPattern>>,
 }
 
 impl TokenEngine {
@@ -76,7 +79,7 @@ impl TokenEngine {
 pub enum Engine {
     Token(TokenEngine),
     // regex with the `fancy_regex` backend is large on the stack
-    Text(Box<Regex>, DefaultHashMap<GraphId, usize>),
+    Text(Shared<Regex>, GraphIndices),
 }
 
 struct TokenMatches<'a> {
@@ -87,7 +90,7 @@ struct TokenMatches<'a> {
 
 struct TextMatches<'a, 't> {
     byte_idx_to_char_idx: DefaultHashMap<usize, usize>,
-    id_to_idx: &'a DefaultHashMap<GraphId, usize>,
+    id_to_idx: &'a GraphIndices,
     captures: CaptureMatches<'a, 't>,
 }
 

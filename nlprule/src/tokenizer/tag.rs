@@ -1,16 +1,13 @@
 //! A dictionary-based tagger.
 
-use crate::{types::*, utils::parallelism::MaybeParallelRefIterator};
-use bimap::BiMap;
-use fst::{IntoStreamer, Map, Streamer};
-use log::error;
-use serde::{Deserialize, Serialize};
-use std::{
-    borrow::Cow,
-    cell::UnsafeCell,
-    fmt,
-    iter::{once, FusedIterator},
+use crate::{
+    types::*,
+    utils::dictionary::{Dictionary, Inflections},
 };
+use bimap::BiMap;
+use log::error;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::{borrow::Cow, fmt, iter::FusedIterator};
 
 #[derive(Debug, Copy, Clone, Serialize, Deserialize, Hash, Eq, PartialEq, Ord, PartialOrd)]
 #[serde(transparent)]
@@ -18,12 +15,25 @@ pub(crate) struct WordIdInt(u32);
 
 #[allow(dead_code)] // used in compile module
 impl WordIdInt {
+    /// The empty string.
+    pub(crate) const EMPTY: WordIdInt = WordIdInt(0);
+    /// All words of the dictionary which are not in the word set of any matcher.
+    pub(crate) const IN_NO_SET: WordIdInt = WordIdInt(u32::MAX);
+
     pub(crate) fn from_value_unchecked(value: u32) -> Self {
         WordIdInt(value)
     }
 
     pub fn value(&self) -> u32 {
         self.0
+    }
+
+    pub(crate) fn to_bytes(self) -> [u8; 4] {
+        self.0.to_be_bytes()
+    }
+
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Self {
+        WordIdInt(bytes.iter().fold(0, |id, byte| id << 8 | *byte as u32))
     }
 }
 
@@ -43,8 +53,15 @@ impl PosIdInt {
 }
 
 /// A potentially identified word. If it is identified as a known word, many optimizations can be applied.
-#[derive(Clone, PartialEq)]
+/// The ID never changes the result, it is only a faster way to get it.
+#[derive(Clone)]
 pub struct WordId<'t>(pub(crate) Cow<'t, str>, pub(crate) Option<WordIdInt>);
+
+impl<'t> PartialEq for WordId<'t> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
 
 impl<'t> fmt::Debug for WordId<'t> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -60,7 +77,7 @@ impl<'t> fmt::Debug for WordId<'t> {
 
 impl<'t> WordId<'t> {
     pub(crate) fn to_owned_id(&self) -> owned::WordId {
-        owned::WordId(self.0.to_string(), self.1)
+        owned::WordId(self.0.to_string())
     }
 
     pub(crate) fn id(&self) -> &Option<WordIdInt> {
@@ -68,7 +85,7 @@ impl<'t> WordId<'t> {
     }
 
     pub(crate) fn empty() -> Self {
-        WordId("".into(), Some(WordIdInt(0)))
+        WordId("".into(), Some(WordIdInt::EMPTY))
     }
 
     /// Gets the word as string.
@@ -189,215 +206,27 @@ impl Default for TaggerLangOptions {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct TaggerFields {
-    tag_fst: Vec<u8>,
-    word_store_fst: Vec<u8>,
-    tag_store: BiMap<String, PosIdInt>,
-    lang_options: TaggerLangOptions,
-    anchors: Vec<String>,
-}
+/// Reads and writes the tags as list ordered by ID.
+mod tag_store_serde {
+    use super::*;
 
-impl From<Tagger> for TaggerFields {
-    fn from(tagger: Tagger) -> Self {
-        let mut tag_fst_items = Vec::new();
-
-        for (word_id, map) in tagger.tags.iter() {
-            let word = tagger.str_for_word_id(&word_id);
-
-            for (i, (inflect_id, pos_id)) in map.iter().enumerate() {
-                assert!(i < 255);
-
-                let key: Vec<u8> = word
-                    .as_bytes()
-                    .iter()
-                    .chain(once(&(i as u8)))
-                    .copied()
-                    .collect();
-                let pos_bytes = pos_id.0.to_be_bytes();
-                let inflect_bytes = inflect_id.0.to_be_bytes();
-
-                let value = u64::from_be_bytes([
-                    inflect_bytes[0],
-                    inflect_bytes[1],
-                    inflect_bytes[2],
-                    inflect_bytes[3],
-                    0,
-                    0,
-                    pos_bytes[0],
-                    pos_bytes[1],
-                ]);
-                tag_fst_items.push((key, value));
-            }
-        }
-
-        tag_fst_items.sort_by(|(a, _), (b, _)| a.cmp(b));
-
-        let mut word_store_items: Vec<_> = tagger
-            .word_store
-            .iter()
-            .map(|(key, value)| (key.clone(), value.0 as u64))
-            .collect();
-        word_store_items.sort_by(|(a, _), (b, _)| a.cmp(b));
-
-        let anchors = word_store_items
-            .iter()
-            .map(|(key, _)| key.clone())
-            // The distance between anchors, there are usually more than 300k words, so a step of 1000 allows dividing
-            // the work between threads nicely. Changing this by a factor of 10 only makes a couple of percent difference in speed.
-            .step_by(1_000)
-            .collect();
-
-        let tag_fst = Map::from_iter(tag_fst_items)
-            .unwrap()
-            .into_fst()
-            .as_bytes()
-            .to_vec();
-        let word_store_fst = Map::from_iter(word_store_items)
-            .unwrap()
-            .into_fst()
-            .as_bytes()
-            .to_vec();
-
-        TaggerFields {
-            tag_fst,
-            word_store_fst,
-            tag_store: tagger.tag_store,
-            lang_options: tagger.lang_options,
-            anchors,
-        }
-    }
-}
-
-/// An (unsafe) shared mutable slice. Can be used if the same index in the slice will never
-/// be used in different threads. See https://stackoverflow.com/a/65182786.
-#[derive(Copy, Clone)]
-struct UnsafeSlice<'a, T> {
-    slice: &'a [UnsafeCell<T>],
-}
-unsafe impl<'a, T: Send + Sync> Send for UnsafeSlice<'a, T> {}
-unsafe impl<'a, T: Send + Sync> Sync for UnsafeSlice<'a, T> {}
-
-impl<'a, T> UnsafeSlice<'a, T> {
-    pub fn new(slice: &'a mut [T]) -> Self {
-        let ptr = slice as *mut [T] as *const [UnsafeCell<T>];
-        Self {
-            slice: unsafe { &*ptr },
-        }
+    pub fn serialize<S: Serializer>(
+        tag_store: &BiMap<String, PosIdInt>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut tags: Vec<_> = tag_store.iter().map(|(tag, id)| (id, tag)).collect();
+        tags.sort();
+        serializer.collect_seq(tags.into_iter().map(|(_, tag)| tag))
     }
 
-    /// SAFETY: It is UB if two threads write to the same index without
-    /// synchronization.
-    pub unsafe fn write(&self, i: usize, value: T) {
-        let ptr = self.slice[i].get();
-        *ptr = value;
-    }
-}
-
-impl From<TaggerFields> for Tagger {
-    fn from(data: TaggerFields) -> Self {
-        let word_store_fst = Map::new(data.word_store_fst).unwrap();
-        let mut word_store: BiMap<String, WordIdInt> = BiMap::with_capacity(word_store_fst.len());
-        let mut stream = word_store_fst.into_stream();
-
-        while let Some((key, value)) = stream.next() {
-            word_store.insert(
-                std::str::from_utf8(key)
-                    .expect("word store keys are valid utf-8.")
-                    .to_owned(),
-                WordIdInt(value as u32),
-            );
-        }
-
-        let tag_fst = Map::new(data.tag_fst).unwrap();
-        let anchors = data.anchors;
-
-        let mut tags: Vec<Option<Vec<(WordIdInt, PosIdInt)>>> = vec![None; word_store.len()];
-        let tag_slice = UnsafeSlice::new(tags.as_mut_slice());
-
-        // Anchors are strings set at more or less equal distance in the FST.
-        // Here, we iterate from one anchor to the next, on each thread.
-        // Because keys in the FST are sorted, we know that each thread will
-        // deal with a disjoint set of words. Thus, the accessed indices never overlap
-        // and we can use the `UnsafeSlice` to avoid synchronization.
-        anchors.maybe_par_iter().enumerate().for_each(|(i, _)| {
-            let mut stream_builder = tag_fst.range().ge(anchors[i].as_bytes());
-
-            if i + 1 < anchors.len() {
-                stream_builder = stream_builder.lt(anchors[i + 1].as_bytes());
-            }
-
-            let mut stream = stream_builder.into_stream();
-
-            let mut current_word_id: Option<WordIdInt> = None;
-            let mut current_vec: Option<Vec<(WordIdInt, PosIdInt)>> = None;
-
-            while let Some((key, value)) = stream.next() {
-                let word = std::str::from_utf8(&key[..key.len() - 1]).unwrap();
-                let word_id = *word_store.get_by_left(word).unwrap();
-
-                let value_bytes = value.to_be_bytes();
-                let lemma_id = WordIdInt(u32::from_be_bytes([
-                    value_bytes[0],
-                    value_bytes[1],
-                    value_bytes[2],
-                    value_bytes[3],
-                ]));
-                let pos_id = PosIdInt(u16::from_be_bytes([value_bytes[6], value_bytes[7]]));
-
-                if current_word_id == Some(word_id) {
-                    current_vec.as_mut().unwrap().push((lemma_id, pos_id));
-                } else {
-                    if let Some(id) = current_word_id {
-                        let word_id_idx = id.0 as usize;
-                        // SAFETY: see above. The word index is unique to this chunk.
-                        unsafe { tag_slice.write(word_id_idx, current_vec.take()) };
-                    }
-
-                    current_word_id = Some(word_id);
-                    current_vec = Some(vec![(lemma_id, pos_id)]);
-                }
-            }
-
-            if let Some(vec) = current_vec {
-                let word_id_idx = current_word_id.unwrap().0 as usize;
-
-                // SAFETY: see above. The word index is unique to this chunk.
-                unsafe { tag_slice.write(word_id_idx, Some(vec)) };
-            }
-        });
-
-        Tagger {
-            tags: WordIdMap(tags),
-            tag_store: data.tag_store,
-            word_store,
-            lang_options: data.lang_options,
-        }
-    }
-}
-
-#[derive(Default, Serialize, Deserialize, Clone)]
-pub(crate) struct WordIdMap<T>(pub Vec<Option<T>>);
-
-impl<T: Clone + Default> WordIdMap<T> {
-    pub fn get(&self, id: &WordIdInt) -> Option<&T> {
-        self.0
-            .get(id.0 as usize)
-            .map(|value| value.as_ref())
-            .flatten()
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = (WordIdInt, &T)> {
-        self.0
-            .iter()
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BiMap<String, PosIdInt>, D::Error> {
+        Ok(Vec::<String>::deserialize(deserializer)?
+            .into_iter()
             .enumerate()
-            .filter_map(|(index, maybe_value)| {
-                if let Some(value) = maybe_value {
-                    Some((WordIdInt(index as u32), value))
-                } else {
-                    None
-                }
-            })
+            .map(|(id, tag)| (tag, PosIdInt(id as u16)))
+            .collect())
     }
 }
 
@@ -409,18 +238,17 @@ pub(crate) enum AddLower {
 
 struct RawTagIter<'a> {
     tagger: &'a Tagger,
-    slice_iter: std::slice::Iter<'a, (WordIdInt, PosIdInt)>,
+    readings: std::vec::IntoIter<(String, PosIdInt)>,
 }
 
 impl<'a> Iterator for RawTagIter<'a> {
     type Item = WordData<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.slice_iter.next().map(move |(lemma_id, pos_id)| {
+        self.readings.next().map(|(lemma, pos_id)| {
             WordData::new(
-                self.tagger
-                    .id_word(self.tagger.str_for_word_id(lemma_id).into()),
-                self.tagger.id_tag(self.tagger.str_for_pos_id(pos_id)),
+                self.tagger.id_word(lemma.into()),
+                PosId::regular(self.tagger.str_for_pos_id(&pos_id), pos_id),
             )
         })
     }
@@ -429,7 +257,7 @@ impl<'a> Iterator for RawTagIter<'a> {
 impl<'a> FusedIterator for RawTagIter<'a> {}
 impl<'a> ExactSizeIterator for RawTagIter<'a> {
     fn len(&self) -> usize {
-        self.slice_iter.len()
+        self.readings.len()
     }
 }
 
@@ -513,45 +341,36 @@ impl<'a> ExactSizeIterator for TagIter<'a> {
 ///
 /// ## Implementation
 ///
-/// The tagger stores two bidirectional maps:
-/// - A POS bimap: A bimap assigning each POS tag a 16-bit ID. POS tags are a closed set, so there is an entry
-/// for every tag in the bimap. This allows e.g. storing a set of IDs of matching tags for a regex instead of actually
-/// evaluating it in the matcher logic.
-/// - A word bimap: A bimap assigning each known word a 32-bit ID. Words are not a closed set, so if an entry in this map
-/// does not exist it only means that the word is not known to nlprule. Still, the map can be used for optimizations similar
-/// to the POS bimap. The word bimap also stores lemmas since there is often a large overlap between known words
-/// and known lemmas.
+/// The readings are stored as [Inflections] from the word to its lemmas, tagged with the ID of the POS tag.
 ///
-/// These two maps can be used to relatively cheaply in terms of memory allow (1) while retaining fast lookup.
+/// Each POS tag has a 16-bit ID. POS tags are a closed set, so this allows e.g. storing a set of IDs of matching tags
+/// for a regex instead of actually evaluating it in the matcher logic.
 ///
-/// There is a `tags` map which associates a Word ID with *multiple* pairs of
-/// `(lemma_id, pos_id)` where the ID for the lemma is a regular 32-bit Word ID.
+/// Words which are in the word set of any matcher have a 32-bit ID, for the same reason. Words are not a closed set, so
+/// for other words the matcher has to be evaluated.
 #[derive(Default, Serialize, Deserialize, Clone)]
-#[serde(from = "TaggerFields", into = "TaggerFields")]
 pub struct Tagger {
-    pub(crate) tags: WordIdMap<Vec<(WordIdInt, PosIdInt)>>,
+    pub(crate) readings: Inflections,
+    /// IDs of the words which are in the word set of any matcher. Also contains known words without readings.
+    pub(crate) word_ids: Dictionary,
+    #[serde(with = "tag_store_serde")]
     pub(crate) tag_store: BiMap<String, PosIdInt>,
-    pub(crate) word_store: BiMap<String, WordIdInt>,
     pub(crate) lang_options: TaggerLangOptions,
 }
 
 impl Tagger {
-    /// Directly looks up the given word in the `tags` map and returns
+    /// Looks up the given word in the dictionary and returns
     /// corresponding [WordData].
     fn get_raw(&self, word: &str) -> RawTagIter {
-        let slice = if let Some(pairs) = self
-            .word_store
-            .get_by_left(word)
-            .and_then(|x| self.tags.get(x))
-        {
-            pairs.as_slice()
-        } else {
-            &[]
-        };
+        let readings: Vec<_> = self
+            .readings
+            .get(word)
+            .map(|(lemma, pos)| (lemma, PosIdInt(pos)))
+            .collect();
 
         RawTagIter {
             tagger: &self,
-            slice_iter: slice.iter(),
+            readings: readings.into_iter(),
         }
     }
 
@@ -591,18 +410,6 @@ impl Tagger {
     #[allow(dead_code)] // used by compile module
     pub(crate) fn tag_store(&self) -> &BiMap<String, PosIdInt> {
         &self.tag_store
-    }
-
-    #[allow(dead_code)] // used by compile module
-    pub(crate) fn word_store(&self) -> &BiMap<String, WordIdInt> {
-        &self.word_store
-    }
-
-    /// Gets the string associated with a word ID.
-    fn str_for_word_id(&self, id: &WordIdInt) -> &str {
-        self.word_store
-            .get_by_right(id)
-            .expect("only valid word ids are created")
     }
 
     /// Gets the string associated with a POS ID.
@@ -657,8 +464,21 @@ impl Tagger {
     /// Tags the given text.
     /// Unknown words will not get a numerical id.
     pub fn id_word<'a>(&self, text: Cow<'a, str>) -> WordId<'a> {
-        let id = self.word_store.get_by_left(text.as_ref()).copied();
+        let id = if text.is_empty() {
+            Some(WordIdInt::EMPTY)
+        } else if let Some(id) = self.word_ids.get(&text) {
+            Some(WordIdInt::from_bytes(&id))
+        } else if self.readings.contains(&text) {
+            Some(WordIdInt::IN_NO_SET)
+        } else {
+            None
+        };
         WordId(text, id)
+    }
+
+    /// Whether the word is in the dictionary.
+    pub fn is_known(&self, word: &str) -> bool {
+        self.id_word(word.into()).1.is_some()
     }
 
     /// Get the tags and lemmas (as [WordData]) for the given word.

@@ -23,11 +23,16 @@ use crate::{
     tokenizer::{
         chunk,
         multiword::{MultiwordTagger, MultiwordTaggerFields},
-        tag::{Tagger, TaggerLangOptions, WordIdMap},
+        tag::{Tagger, TaggerLangOptions},
         Tokenizer, TokenizerLangOptions,
     },
     types::*,
-    utils::{parallelism::MaybeParallelIterator, regex::Regex},
+    utils::{
+        codec::{BitMask, Shared},
+        dictionary::Inflections,
+        parallelism::MaybeParallelRefIterator,
+        regex::Regex,
+    },
 };
 
 use super::{parse_structure::BuildInfo, Error};
@@ -102,12 +107,14 @@ impl Tagger {
     /// separated by tabs, to be added to the tagger.
     /// * `remove_paths`: Paths to files where each line contains the word, lemma and tag, respectively,
     /// separated by tabs, to be removed from the tagger if present in the files from `paths`.
+    ///
+    /// Also returns all known words, sorted. The words do not have IDs yet, see [BuildInfo::word_ids].
     pub(in crate::compile) fn from_dumps<S1: AsRef<Path>, S2: AsRef<Path>>(
         paths: &[S1],
         remove_paths: &[S2],
         common_words: &HashSet<String>,
         lang_options: TaggerLangOptions,
-    ) -> std::io::Result<Self> {
+    ) -> std::io::Result<(Self, Vec<String>)> {
         let mut tag_store = HashSet::new();
         let mut word_store = HashSet::new();
 
@@ -182,40 +189,33 @@ impl Tagger {
             tag_store.insert(i, special_pos.to_string());
         }
 
-        let word_store: BiMap<_, _> = word_store
-            .iter()
-            .enumerate()
-            .map(|(i, x)| (x.to_string(), WordIdInt::from_value_unchecked(i as u32)))
-            .collect();
+        let words: Vec<String> = word_store.into_iter().map(|word| word.to_string()).collect();
         let tag_store: BiMap<_, _> = tag_store
             .iter()
             .enumerate()
             .map(|(i, x)| (x.to_string(), PosIdInt::from_value_unchecked(i as u16)))
             .collect();
 
-        let mut tags: Vec<Option<Vec<(WordIdInt, PosIdInt)>>> = vec![None; word_store.len()];
-
-        for (word, inflection, tag) in lines.iter() {
-            let word_id = word_store.get_by_left(word).unwrap();
-            let lemma_id = word_store.get_by_left(inflection).unwrap();
-            let pos_id = tag_store.get_by_left(tag).unwrap();
-
-            match &mut tags[word_id.value() as usize] {
-                Some(vec) => {
-                    vec.push((*lemma_id, *pos_id));
-                }
-                None => {
-                    tags[word_id.value() as usize] = Some(vec![(*lemma_id, *pos_id)]);
-                }
-            }
+        let mut readings: HashMap<&str, Vec<(String, u16)>> = HashMap::new();
+        for (word, lemma, tag) in lines.iter().filter(|(word, _, _)| !word.is_empty()) {
+            let pos = tag_store.get_by_left(tag).unwrap();
+            readings
+                .entry(word)
+                .or_default()
+                .push((lemma.clone(), pos.value()));
         }
 
-        Ok(Tagger {
-            tags: WordIdMap(tags),
-            word_store,
+        let tagger = Tagger {
+            readings: Inflections::new(
+                readings
+                    .into_iter()
+                    .map(|(word, readings)| (word.to_string(), readings)),
+            ),
+            word_ids: Default::default(),
             tag_store,
             lang_options,
-        })
+        };
+        Ok((tagger, words))
     }
 }
 
@@ -321,67 +321,73 @@ fn literal_alternatives(regex: &Regex) -> Option<Vec<String>> {
 impl TextMatcher {
     pub(in crate::compile) fn new(matcher: Matcher, info: &mut BuildInfo) -> Self {
         // can not cache a matcher that depends on the graph
-        let set = if matcher.graph_id().is_some() {
-            None
-        } else if let either::Right(regex) = &matcher.matcher {
-            let mut hasher = DefaultHasher::default();
-            regex.hash(&mut hasher);
-            matcher.negate.hash(&mut hasher);
-            matcher.empty_always_false.hash(&mut hasher);
-            let matcher_hash = hasher.finish();
+        let set = match &matcher.matcher {
+            either::Right(regex) if matcher.graph_id().is_none() => {
+                let mut hasher = DefaultHasher::default();
+                regex.hash(&mut hasher);
+                matcher.negate.hash(&mut hasher);
+                matcher.empty_always_false.hash(&mut hasher);
+                let matcher_hash = hasher.finish();
 
-            if let Some(set) = info.mut_regex_cache().get(&matcher_hash) {
-                set.clone()
-            } else if let Some(words) = literal_alternatives(regex).filter(|_| !matcher.negate) {
-                // fast path: a pure alternation of literals resolves through the
-                // word store directly instead of matching every word against the regex.
-                let set: DefaultHashSet<_> = words
-                    .iter()
-                    .flat_map(|word| info.words_ignoring_case(word))
-                    .filter(|(word, _)| matcher.is_match(word, None, None))
-                    .map(|(_, id)| *id)
-                    .collect();
-                let set = if set.len() > 100 { None } else { Some(set) };
-                info.mut_regex_cache().insert(matcher_hash, set.clone());
-                set
-            } else {
-                let data: Vec<_> = info.tagger().word_store().iter().collect();
-
-                let set: DefaultHashSet<_> = data
-                    .into_maybe_par_iter()
-                    .filter_map(|(word, id)| {
-                        if matcher.is_match(word.as_str(), None, None) {
-                            Some(*id)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-
-                // there are some regexes which match lots of strings
-                // this cutoff is pretty arbitrary but without any threshold the size of some sets blows up
-                // the vast majority of regexes matches less than 100 strings from manual inspection
-                let set = if set.len() > 100 { None } else { Some(set) };
-                info.mut_regex_cache().insert(matcher_hash, set.clone());
-                set
+                let words = match info.mut_regex_cache().get(&matcher_hash) {
+                    Some(words) => words.clone(),
+                    None => {
+                        let words = Self::matching_words(&matcher, regex, info);
+                        info.mut_regex_cache().insert(matcher_hash, words.clone());
+                        words
+                    }
+                };
+                words.map(|words| Shared::new(info.assign_ids(&words)))
             }
-        } else {
-            None
+            _ => None,
         };
 
         TextMatcher { matcher, set }
+    }
+
+    /// Indices of all known words which match, `None` if there are too many.
+    fn matching_words(matcher: &Matcher, regex: &Regex, info: &BuildInfo) -> Option<Vec<u32>> {
+        let is_match = |index: &u32| matcher.is_match(info.word(*index), None, None);
+
+        let words: Vec<u32> = match literal_alternatives(regex).filter(|_| !matcher.negate) {
+            // a pure alternation of literals can be looked up instead of matching every word against the regex
+            Some(literals) => {
+                let mut words: Vec<_> = literals
+                    .iter()
+                    .flat_map(|word| info.words_ignoring_case(word))
+                    .copied()
+                    .filter(is_match)
+                    .collect();
+                words.sort_unstable();
+                words.dedup();
+                words
+            }
+            None => info
+                .word_indices()
+                .maybe_par_iter()
+                .map(|index| *index)
+                .filter(is_match)
+                .collect(),
+        };
+
+        // there are some regexes which match lots of strings
+        // this cutoff is pretty arbitrary but without any threshold the size of some sets blows up
+        // the vast majority of regexes matches less than 100 strings from manual inspection
+        Some(words).filter(|words| words.len() <= 100)
     }
 }
 
 impl PosMatcher {
     pub(in crate::compile) fn new(matcher: Matcher, info: &mut BuildInfo) -> Self {
-        let mut mask = vec![false; info.tagger().tag_store().len()];
+        let tag_store = info.tagger().tag_store();
+        let mask = (0..tag_store.len()).map(|id| {
+            let tag = tag_store.get_by_right(&PosIdInt::from_value_unchecked(id as u16));
+            matcher.is_match(tag.expect("ids are dense"), None, None)
+        });
 
-        for (word, id) in info.tagger().tag_store().iter() {
-            mask[id.value() as usize] = matcher.is_match(word.as_str(), None, None);
+        PosMatcher {
+            mask: Shared::new(BitMask::new(mask)),
         }
-
-        PosMatcher { mask }
     }
 }
 
@@ -713,14 +719,14 @@ impl Engine {
             Engine::Text(_, id_to_idx) => &id_to_idx,
         };
 
-        let max_id = *map
-            .keys()
-            .max()
-            .ok_or_else(|| Error::Unexpected("graph is empty".into()))?;
-
         // ideally this should throw an error but LT is more lenient than nlprule
-        if !map.contains_key(&id) {
-            id = max_id;
+        if map.get(id).is_none() {
+            let count = map.0.len();
+            id = GraphId(
+                count
+                    .checked_sub(1)
+                    .ok_or_else(|| Error::Unexpected("graph is empty".into()))?,
+            );
         }
 
         Ok(id)
@@ -731,7 +737,7 @@ mod composition {
     use super::*;
     use crate::{
         rule::engine::composition::{
-            AndAtom, Atom, Composition, FalseAtom, GraphId, NotAtom, OffsetAtom, OrAtom, Part,
+            AndAtom, Atom, Composition, FalseAtom, GraphId, GraphIndices, NotAtom, OffsetAtom, OrAtom, Part,
             Quantifier, TrueAtom,
         },
         utils::regex::Regex,
@@ -787,7 +793,7 @@ mod composition {
             empty_always_false: bool,
         ) -> Self {
             Matcher {
-                matcher: either::Right(regex),
+                matcher: either::Right(Shared::new(regex)),
                 negate,
                 case_sensitive: true, // handled by regex, should maybe be an option
                 empty_always_false,
@@ -889,14 +895,11 @@ mod composition {
 
     impl Composition {
         pub(in crate::compile) fn new(mut parts: Vec<Part>) -> Result<Self, Error> {
-            let mut id_to_idx = DefaultHashMap::default();
-            id_to_idx.insert(GraphId(0), 0);
-            let mut current_id = 1;
+            let mut id_to_idx = GraphIndices(vec![0]);
 
             for (i, part) in parts.iter().enumerate() {
                 if part.visible {
-                    id_to_idx.insert(GraphId(current_id), i + 1);
-                    current_id += 1;
+                    id_to_idx.0.push(i + 1);
                 }
             }
 
@@ -907,7 +910,7 @@ mod composition {
             for (i, part) in parts.iter_mut().enumerate() {
                 for id in part.atom.mut_graph_ids() {
                     loop {
-                        let index = *id_to_idx.get(&id).ok_or_else(|| {
+                        let index = id_to_idx.get(*id).ok_or_else(|| {
                             Error::Unexpected(format!("id must exist in graph: {:?}", id))
                         })?;
 
@@ -922,7 +925,7 @@ mod composition {
             }
 
             Ok(Composition {
-                parts,
+                parts: parts.into_iter().map(Shared::new).collect(),
                 id_to_idx,
                 can_stop_mask,
             })

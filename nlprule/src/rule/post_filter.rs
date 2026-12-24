@@ -250,8 +250,8 @@ fn is_known_word(replacement: &str, tagger: &Tagger) -> bool {
     }
 
     parts.iter().all(|part| {
-        tagger.id_word((*part).into()).1.is_some()
-            || tagger.id_word(part.to_lowercase().into()).1.is_some()
-            || tagger.id_word(part.to_uppercase().into()).1.is_some()
+        tagger.is_known(part)
+            || tagger.is_known(&part.to_lowercase())
+            || tagger.is_known(&part.to_uppercase())
     })
 }

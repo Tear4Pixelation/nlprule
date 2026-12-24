@@ -1,6 +1,13 @@
 use std::iter;
 
-use crate::{tokenizer::tag::Tagger, types::*, utils::regex::Regex};
+use crate::{
+    tokenizer::tag::Tagger,
+    types::*,
+    utils::{
+        codec::{BitMask, IntSet, Shared},
+        regex::Regex,
+    },
+};
 use enum_dispatch::enum_dispatch;
 use lazy_static::lazy_static;
 use serde::{Deserialize, Serialize};
@@ -10,7 +17,7 @@ type Context<'a, 't> = (&'a MatchSentence<'t>, &'a MatchGraph<'t>);
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Matcher {
-    pub matcher: either::Either<either::Either<String, GraphId>, Regex>,
+    pub matcher: either::Either<either::Either<String, GraphId>, Shared<Regex>>,
     pub negate: bool,
     pub case_sensitive: bool,
     pub empty_always_false: bool,
@@ -141,7 +148,8 @@ impl Matcher {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub(crate) struct TextMatcher {
     pub(crate) matcher: Matcher,
-    pub(crate) set: Option<DefaultHashSet<WordIdInt>>,
+    /// IDs of all known words which match.
+    pub(crate) set: Option<Shared<IntSet>>,
 }
 
 impl TextMatcher {
@@ -151,29 +159,23 @@ impl TextMatcher {
         context: Option<Context>,
         case_sensitive: Option<bool>,
     ) -> bool {
-        if self.set.is_none() {
-            return self
+        match (&self.set, word_id.id()) {
+            (Some(set), Some(id)) => set.contains(id.value()),
+            _ => self
                 .matcher
-                .is_match(word_id.as_str(), context, case_sensitive);
-        }
-
-        if let Some(id) = word_id.id() {
-            self.set.as_ref().unwrap().contains(id)
-        } else {
-            self.matcher
-                .is_match(word_id.as_str(), context, case_sensitive)
+                .is_match(word_id.as_str(), context, case_sensitive),
         }
     }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct PosMatcher {
-    pub mask: Vec<bool>,
+    pub mask: Shared<BitMask>,
 }
 
 impl PosMatcher {
     pub fn is_match(&self, pos: &PosId) -> bool {
-        self.mask[pos.id().value() as usize]
+        self.mask.get(pos.id().value() as usize)
     }
 }
 
@@ -434,6 +436,18 @@ impl GraphId {
     }
 }
 
+/// The index in the graph for each graph ID.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct GraphIndices(pub(crate) Vec<usize>);
+
+impl GraphIndices {
+    /// Gets the index in the graph of this ID.
+    pub fn get(&self, id: GraphId) -> Option<usize> {
+        self.0.get(id.0).copied()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct MatchSentence<'t> {
     sentence: &'t Sentence<'t>,
@@ -484,11 +498,11 @@ impl<'t> MatchSentence<'t> {
 #[derive(Debug, Clone)]
 pub struct MatchGraph<'t> {
     groups: Vec<Group>,
-    id_to_idx: &'t DefaultHashMap<GraphId, usize>,
+    id_to_idx: &'t GraphIndices,
 }
 
 lazy_static! {
-    static ref EMPTY_MAP: DefaultHashMap<GraphId, usize> = DefaultHashMap::default();
+    static ref EMPTY_MAP: GraphIndices = GraphIndices::default();
 }
 
 impl<'t> Default for MatchGraph<'t> {
@@ -501,7 +515,7 @@ impl<'t> Default for MatchGraph<'t> {
 }
 
 impl<'t> MatchGraph<'t> {
-    pub fn new(groups: Vec<Group>, id_to_idx: &'t DefaultHashMap<GraphId, usize>) -> Self {
+    pub fn new(groups: Vec<Group>, id_to_idx: &'t GraphIndices) -> Self {
         MatchGraph { groups, id_to_idx }
     }
 
@@ -514,9 +528,8 @@ impl<'t> MatchGraph<'t> {
     }
 
     pub fn get_index(&self, id: GraphId) -> usize {
-        *self
-            .id_to_idx
-            .get(&id)
+        self.id_to_idx
+            .get(id)
             .expect("only valid graph indices exist")
     }
 
@@ -579,8 +592,8 @@ pub struct Part {
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Composition {
-    pub(crate) parts: Vec<Part>,
-    pub(crate) id_to_idx: DefaultHashMap<GraphId, usize>,
+    pub(crate) parts: Vec<Shared<Part>>,
+    pub(crate) id_to_idx: GraphIndices,
     pub(crate) can_stop_mask: Vec<bool>,
 }
 

@@ -8,7 +8,7 @@ use crate::{
     rule::id::{Index, Selector},
     rule::MatchSentence,
     types::*,
-    utils::{parallelism::MaybeParallelRefIterator, regex::Regex},
+    utils::{codec, parallelism::MaybeParallelRefIterator, regex::Regex},
     Error,
 };
 use fs_err::File;
@@ -204,12 +204,12 @@ impl Tokenizer {
     /// - If the file content can not be deserialized to a rules set.
     pub fn new<P: AsRef<Path>>(p: P) -> Result<Self, Error> {
         let reader = BufReader::new(File::open(p.as_ref())?);
-        Ok(bincode::deserialize_from(reader)?)
+        codec::read(reader)
     }
 
     /// Creates a new tokenizer from a reader.
     pub fn from_reader<R: Read>(reader: R) -> Result<Self, Error> {
-        Ok(bincode::deserialize_from(reader)?)
+        codec::read(reader)
     }
 
     /// Enable LT BretonWordTokenizer apostrophe handling for this tokenizer.
@@ -221,7 +221,7 @@ impl Tokenizer {
 
     /// Serializes this rules set to a writer.
     pub fn to_writer<W: Write>(&self, writer: W) -> Result<(), Error> {
-        Ok(bincode::serialize_into(writer, &self)?)
+        codec::write(writer, self)
     }
 
     /// Gets all disambigation rules in the order they are applied.
@@ -232,6 +232,18 @@ impl Tokenizer {
     /// Gets the lexical tagger.
     pub fn tagger(&self) -> &Arc<Tagger> {
         &self.tagger
+    }
+
+    #[allow(dead_code)] // used in compile module
+    pub(crate) fn remove_examples(&mut self) {
+        for rule in &mut self.rules {
+            rule.examples = Vec::new();
+        }
+    }
+
+    #[allow(dead_code)] // used in compile module
+    pub(crate) fn set_tagger(&mut self, tagger: Arc<Tagger>) {
+        self.tagger = tagger;
     }
 
     /// Gets the chunker if one exists.
@@ -312,7 +324,7 @@ impl Tokenizer {
             let mut tokens = Vec::new();
             for pretoken in split(text, split_char) {
                 // if the token is in the dictionary, we add it right away
-                if self.tagger.id_word(pretoken.into()).1.is_some() {
+                if self.tagger.is_known(pretoken) {
                     tokens.push(pretoken);
                 } else if self.lang_options.split_edge_hyphens
                     && pretoken.chars().count() > 2
@@ -369,7 +381,7 @@ impl Tokenizer {
                     let rest_upper = rest[apos_len..].chars().any(char::is_uppercase);
                     if !left.is_empty()
                         && (rest_upper || rest[apos_len..].chars().count() > 1)
-                        && self.tagger.id_word(left.into()).1.is_some()
+                        && self.tagger.is_known(left)
                     {
                         // known left part + uppercase remainder (We'RE):
                         // glue the apostrophe to the rest, like LT

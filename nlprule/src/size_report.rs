@@ -5,6 +5,7 @@ use crate::filter::Filter;
 use crate::rule::engine::composition::{Atom, Composition, Matcher, PosMatcher, TextMatcher};
 use crate::rule::engine::Engine;
 use crate::rule::Unification;
+use crate::utils::codec;
 use crate::{Rules, Tokenizer};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashSet};
@@ -13,7 +14,7 @@ use std::collections::{BTreeMap, HashSet};
 pub type Report = BTreeMap<String, (u64, usize)>;
 
 fn size<T: Serialize + ?Sized>(value: &T) -> u64 {
-    bincode::serialized_size(value).unwrap_or(0)
+    codec::to_bytes(value).len() as u64
 }
 
 #[derive(Default)]
@@ -24,7 +25,7 @@ struct Walker {
 
 impl Walker {
     fn add<T: Serialize + ?Sized>(&mut self, name: &str, value: &T) {
-        let bytes = bincode::serialize(value).unwrap_or_default();
+        let bytes = codec::to_bytes(value);
         let entry = self.report.entry(name.to_string()).or_default();
         entry.0 += bytes.len() as u64;
         entry.1 += 1;
@@ -51,9 +52,7 @@ impl Walker {
     fn text_matcher(&mut self, matcher: &TextMatcher) {
         self.matcher(&matcher.matcher);
         if let Some(set) = &matcher.set {
-            let mut ids: Vec<_> = set.iter().copied().collect();
-            ids.sort();
-            self.add("  word id sets", &ids);
+            self.add("  word id sets", set);
         }
     }
 
@@ -110,6 +109,20 @@ impl Walker {
 }
 
 impl Rules {
+    /// The serialized large components of this rule set, to see how well they can be compressed.
+    pub fn component_bytes(&self) -> Vec<(&'static str, Vec<u8>)> {
+        let data = &self.filter_data;
+        let mut rules = Vec::new();
+        codec::write(&mut rules, &self.rules).expect("writing to a vector does not fail");
+        vec![
+            ("speller", codec::to_bytes(&data.speller)),
+            ("multitoken", codec::to_bytes(&data.multitoken)),
+            ("added compounds", codec::to_bytes(&data.added_compound)),
+            ("synthesizer", codec::to_bytes(&self.synth)),
+            ("rules", rules),
+        ]
+    }
+
     /// Serialized size of the components of this rule set.
     pub fn size_report(&self) -> Report {
         let mut walker = Walker::default();
@@ -136,6 +149,8 @@ impl Tokenizer {
     pub fn size_report(&self) -> Report {
         let mut walker = Walker::default();
         walker.add("tagger", &self.tagger);
+        walker.add("tagger: readings", &self.tagger.readings);
+        walker.add("tagger: word ids", &self.tagger.word_ids);
         walker.add("chunker", &self.chunker);
         walker.add("multiword tagger", &self.multiword_tagger);
         for rule in &self.rules {
