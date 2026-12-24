@@ -6,8 +6,8 @@
 //! stored once per language (on [crate::rules::Rules]), mirroring how LT
 //! keeps these as static instances in the filter classes.
 
-use super::compound::{Compounds, Spelling};
-use crate::utils::{automaton::Node, dictionary::Dictionary};
+use super::compound;
+use crate::utils::{automaton::Node, dictionary::Dictionary, regex::Regex};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -18,23 +18,54 @@ const FIRST_UPPER: u8 = 0x40;
 const OTHER: u8 = 0x20;
 const FREQUENCY: u8 = 0x1f;
 
+/// Flags of a word which are stored in an optional second byte. The largest value is less than any character.
+/// The word can be the last part of a compound.
+pub(crate) const COMPOUND_END: u8 = 1;
+/// The word is from one of LanguageTool's lists, so other words can be attached to it.
+pub(crate) const LISTED: u8 = 2;
+/// The word can be a part if an unknown compound is split.
+pub(crate) const SPLIT_PART: u8 = 4;
+const ALL_FLAGS: u8 = COMPOUND_END | LISTED | SPLIT_PART;
+
 /// A speller vocabulary. Approximates LT's `MorfologikSpeller`.
 #[derive(Serialize, Deserialize, Default, Clone, Debug)]
 pub struct SpellerDict {
     /// Lowercased word -> casings and frequency,
     /// where frequency is morfologik's 0..=25 rank (higher = more frequent).
     words: Dictionary,
-    /// Whether words can be joined, see [Compounds]. Most such words are not in the vocabulary.
-    has_compounds: bool,
+    /// Lowercased parts of compounds with their flags, see [compound]. Most such words are not in the vocabulary.
+    compound_parts: Dictionary,
     /// Words which are wrong even if their parts are known.
     prohibited: Dictionary,
     prohibited_starts: Vec<String>,
     prohibited_ends: Vec<String>,
+    /// Usual mistakes: what is written, and what it can stand for. They do not count as edits.
+    replacement_pairs: Vec<(String, String)>,
+    /// Corrections made by hand, separated by tabs.
+    corrections: Dictionary,
+    /// Regexes of words, with the regex of the part to replace, and its replacement.
+    correction_patterns: Vec<[String; 3]>,
+}
+
+/// A word of the vocabulary which is similar to a wrong word.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Similar {
+    pub distance: usize,
+    pub frequency: u8,
+    pub word: String,
 }
 
 /// Uppercases the first character.
 fn capitalize(word: &str) -> String {
     crate::utils::apply_to_first(word, |first| first.to_uppercase().collect())
+}
+
+/// The flags in the second byte of a value, and the other casings after it.
+fn split_value(value: &[u8]) -> (u8, &[u8]) {
+    match value.get(1) {
+        Some(flags) if *flags <= ALL_FLAGS => (*flags, &value[2..]),
+        _ => (0, &value[1..]),
+    }
 }
 
 /// All casings and the frequency of a word.
@@ -47,71 +78,100 @@ fn unpack(lower: &str, value: &[u8]) -> (Vec<String>, u8) {
         forms.push(capitalize(lower));
     }
     if value[0] & OTHER != 0 {
-        let others = std::str::from_utf8(&value[1..]).expect("words are valid UTF-8");
+        let others = std::str::from_utf8(split_value(value).1).expect("words are valid UTF-8");
         forms.extend(others.split('\t').map(|form| form.to_string()));
     }
     (forms, value[0] & FREQUENCY)
 }
 
-/// Which casings there are, by the value of a word.
-fn spelling(value: &[u8]) -> Spelling {
-    Spelling {
-        lower: value[0] & LOWER != 0,
-        upper: value[0] & FIRST_UPPER != 0,
-    }
-}
-
 impl SpellerDict {
-    /// Builds a dictionary from words and their frequencies.
+    /// Builds a dictionary from words, their frequencies and flags.
     ///
-    /// With `has_compounds`, words are left out if they consist of other words.
+    /// With parts of compounds, words are left out if they consist of other words.
     #[cfg(any(feature = "compile", test))]
     pub(crate) fn new<'a>(
-        words: impl Iterator<Item = (&'a str, u8)>,
-        has_compounds: bool,
+        words: impl Iterator<Item = (&'a str, u8, u8)>,
+        compound_parts: &HashMap<String, u8>,
     ) -> Self {
-        let mut values: HashMap<String, Vec<u8>> = HashMap::new();
-        for (word, frequency) in words {
+        #[derive(Default)]
+        struct Entry {
+            value: u8,
+            flags: u8,
+            others: Vec<String>,
+        }
+        let mut entries: HashMap<String, Entry> = HashMap::new();
+        for (word, frequency, flags) in words {
             let lower = word.to_lowercase();
             let is_lower = lower == word;
             let is_first_upper = !is_lower && capitalize(&lower) == word;
-            let value = values.entry(lower).or_insert_with(|| vec![0]);
-            value[0] = value[0] & !FREQUENCY | frequency.max(value[0] & FREQUENCY);
+            let entry = entries.entry(lower).or_default();
+            entry.value = entry.value & !FREQUENCY | frequency.max(entry.value & FREQUENCY);
+            // words are only attached to words in uppercase
+            entry.flags |= if is_lower { flags & !LISTED } else { flags };
             if is_lower {
-                value[0] |= LOWER;
+                entry.value |= LOWER;
             } else if is_first_upper {
-                value[0] |= FIRST_UPPER;
+                entry.value |= FIRST_UPPER;
             } else {
-                if value[0] & OTHER != 0 {
-                    value.push(b'\t');
-                }
-                value[0] |= OTHER;
-                value.extend(word.as_bytes());
+                entry.value |= OTHER;
+                entry.others.push(word.to_string());
             }
         }
 
-        if has_compounds {
-            // The parts are shorter, so they are already checked. A part which is left out consists of parts itself.
-            let mut by_length: Vec<String> = values.keys().cloned().collect();
-            by_length.sort_unstable_by_key(|word| (word.len(), word.clone()));
-            for word in by_length {
-                let compounds = Compounds::new(|part: &str| values.get(part).map(|value| spelling(value)));
-                let value = &values[&word];
-                let Spelling { lower, upper } = spelling(value);
-                let is_compound = value[0] & (FREQUENCY | OTHER) == 0
-                    && (!upper || compounds.is_compound(&word, Spelling { upper, lower: false }))
-                    && (!lower || compounds.is_compound(&word, Spelling { lower, upper: false }));
-                if is_compound {
-                    values.remove(&word);
-                }
+        if !compound_parts.is_empty() {
+            // all parts of a word which is left out are parts themselves
+            let compounds: Vec<String> = entries
+                .iter()
+                .filter(|(word, entry)| {
+                    entry.value == FIRST_UPPER
+                        && entry.flags & SPLIT_PART == 0
+                        && compound::is_compound(
+                            word,
+                            |part| compound_parts.get(part).copied().unwrap_or(0),
+                            |part| entries.get(part).map_or(false, |entry| entry.flags & COMPOUND_END != 0),
+                        )
+                })
+                .map(|(word, _)| word.clone())
+                .collect();
+            for word in compounds {
+                entries.remove(&word);
             }
         }
 
+        let values = entries.into_iter().map(|(word, entry)| {
+            let mut value = vec![entry.value];
+            if entry.flags != 0 {
+                value.push(entry.flags);
+            }
+            value.extend(entry.others.join("\t").into_bytes());
+            (word, value)
+        });
         SpellerDict {
             words: Dictionary::new(values),
-            has_compounds,
+            compound_parts: Dictionary::new(compound_parts.iter().map(|(part, flags)| (part.clone(), vec![*flags]))),
             ..Default::default()
         }
+    }
+
+    /// Sets the usual mistakes, one per line as wrong and right text, separated by a tab.
+    #[cfg(feature = "compile")]
+    pub(crate) fn set_replacement_pairs(&mut self, text: &str) {
+        let pairs = text.lines().filter_map(|line| line.split_once('\t'));
+        self.replacement_pairs = pairs.map(|(from, to)| (from.to_string(), to.to_string())).collect();
+    }
+
+    /// Sets the corrections made by hand, see `build/german_corrections.py`.
+    #[cfg(feature = "compile")]
+    pub(crate) fn set_corrections(&mut self, text: &str) {
+        let words = text.lines().filter_map(|line| line.strip_prefix('=')?.split_once('\t'));
+        self.corrections = Dictionary::new(words.map(|(word, corrections)| (word.to_string(), corrections.into())));
+        let patterns = text.lines().filter_map(|line| line.strip_prefix('~'));
+        self.correction_patterns = patterns
+            .filter_map(|line| {
+                let mut fields = line.split('\t').map(|field| field.to_string());
+                Some([fields.next()?, fields.next()?, fields.next()?])
+            })
+            .collect();
     }
 
     /// Sets words which are always wrong. `start.*` and `.*end` stand for all words with this start or end.
@@ -142,79 +202,86 @@ impl SpellerDict {
         self.words.is_empty()
     }
 
-    /// Whether the word is spelled correctly. Lowercase words can also be written with uppercase letters.
-    pub fn is_known(&self, word: &str) -> bool {
+    /// The flags of a word in the vocabulary if it can have this casing.
+    fn flags(&self, word: &str) -> Option<u8> {
         let lower = word.to_lowercase();
+        let value = self.words.get(&lower)?;
         let is_lower = lower == word;
         let is_first_upper = !is_lower && capitalize(&lower) == word;
         let is_upper = !is_lower && word.to_uppercase() == word;
-        if let Some(value) = self.words.get(&lower) {
-            let known = spelling(&value);
-            if known.lower && (is_lower || is_first_upper || is_upper)
-                || known.upper && (is_first_upper || is_upper)
-                || value[0] & OTHER != 0 && unpack(&lower, &value).0.iter().any(|form| form == word)
-            {
-                return true;
-            }
-        }
-        self.has_compounds
-            && (is_lower || is_first_upper || is_upper)
-            && self.compounds().is_compound(
-                &lower,
-                Spelling {
-                    lower: is_lower || is_upper,
-                    upper: is_first_upper || is_upper,
-                },
-            )
+        let has_casing = value[0] & LOWER != 0 && (is_lower || is_first_upper || is_upper)
+            || value[0] & FIRST_UPPER != 0 && (is_first_upper || is_upper)
+            || value[0] & OTHER != 0 && unpack(&lower, &value).0.iter().any(|form| form == word);
+        Some(split_value(&value).0).filter(|_| has_casing)
     }
 
-    fn compounds(&self) -> Compounds<impl Fn(&str) -> Option<Spelling> + '_> {
-        Compounds::new(move |word: &str| self.words.get(word).map(|value| spelling(&value)))
+    /// Whether the word is spelled correctly. Lowercase words can also be written with uppercase letters.
+    pub fn is_known(&self, word: &str) -> bool {
+        self.flags(word).is_some() || self.is_compound(word)
+    }
+
+    fn is_compound(&self, word: &str) -> bool {
+        if self.compound_parts.is_empty() || !word.chars().next().map_or(false, |first| first.is_uppercase()) {
+            return false;
+        }
+        let lower = word.to_lowercase();
+        (capitalize(&lower) == word || word.to_uppercase() == word)
+            && compound::is_compound(&lower, |part| self.compound_flags(part), |part| self.is_compound_end(part))
+    }
+
+    /// The flags of a lowercased part of compounds, see [compound].
+    pub(crate) fn compound_flags(&self, part: &str) -> u8 {
+        self.compound_parts.get(part).map_or(0, |value| value[0])
+    }
+
+    fn is_compound_end(&self, part: &str) -> bool {
+        self.words.get(part).map_or(false, |value| split_value(&value).0 & COMPOUND_END != 0)
+    }
+
+    /// Whether unknown compounds can have this lowercased part.
+    pub(crate) fn is_split_part(&self, part: &str) -> bool {
+        self.words.get(part).map_or(false, |value| split_value(&value).0 & SPLIT_PART != 0)
+    }
+
+    /// The length of the longest start of the word which is in one of LanguageTool's lists.
+    pub(crate) fn listed_start(&self, word: &str) -> usize {
+        let is_listed = |end: &usize| self.flags(&word[..*end]).map_or(false, |flags| flags & LISTED != 0);
+        let ends = word.char_indices().map(|(end, _)| end).skip(1).chain(Some(word.len()));
+        ends.collect::<Vec<_>>().into_iter().rev().find(is_listed).unwrap_or(0)
+    }
+
+    /// How often the word is used, from 0 to 25. Compounds which are not in the vocabulary are rare.
+    pub(crate) fn frequency(&self, word: &str) -> u8 {
+        self.words.get(&word.to_lowercase()).map_or(0, |value| value[0] & FREQUENCY)
+    }
+
+    /// Corrections which were made by hand for this word.
+    pub(crate) fn corrections(&self, word: &str) -> Vec<String> {
+        if let Some(corrections) = self.corrections.get(word) {
+            let corrections = String::from_utf8(corrections).expect("words are valid UTF-8");
+            return corrections.split('\t').map(|word| word.to_string()).collect();
+        }
+        let matching = self
+            .correction_patterns
+            .iter()
+            .find(|[pattern, ..]| Regex::new(format!("^(?:{})$", pattern)).is_match(word));
+        matching.map_or_else(Vec::new, |[_, wrong, right]| {
+            let wrong = Regex::new(wrong.clone());
+            let captures = wrong.captures(word);
+            let part = captures.as_ref().and_then(|captures| captures.get(0));
+            part.map(|part| format!("{}{}{}", &word[..part.start()], right, &word[part.end()..])).into_iter().collect()
+        })
     }
 
     /// Finds corrections of a wrong word, the best first.
     pub fn suggest(&self, word: &str, max_distance: usize) -> Vec<String> {
-        let mut found = self.search(word, max_distance, false);
-        if self.has_compounds {
-            found.extend(self.suggest_compounds(word));
-        }
-        Self::ranked(found)
+        Self::ranked(self.search(word, max_distance, false))
     }
 
-    /// Finds corrections of a wrong word with several parts, in which one part has one mistake.
-    fn suggest_compounds(&self, word: &str) -> Vec<(usize, u8, String)> {
-        let lower = word.to_lowercase();
-        let is_upper = lower != word;
-        let spelling = Spelling {
-            upper: is_upper,
-            lower: !is_upper,
-        };
-        let compounds = self.compounds();
-        let mut candidates = std::collections::HashSet::new();
-        for (index, _) in lower.char_indices().skip(3) {
-            let (head, tail) = lower.split_at(index);
-            if tail.chars().count() < 3 {
-                break;
-            }
-            let is_tail = self.words.contains_key(tail) || compounds.is_compound(tail, spelling);
-            if is_tail {
-                for (_, _, form) in self.search(head, 1, false) {
-                    candidates.insert(format!("{}{}", form.to_lowercase(), tail));
-                }
-            }
-            if self.words.contains_key(head) || compounds.is_compound(head, spelling) {
-                for (_, _, form) in self.search(tail, 1, false) {
-                    candidates.insert(format!("{}{}", head, form.to_lowercase()));
-                }
-            }
-        }
-        let mut candidates: Vec<_> = candidates
-            .into_iter()
-            .filter(|candidate| compounds.is_compound(candidate, spelling))
-            .map(|candidate| (1, 0, if is_upper { capitalize(&candidate) } else { candidate }))
-            .collect();
-        candidates.sort();
-        candidates
+    /// Finds similar words, in no special order.
+    pub(crate) fn similar(&self, word: &str, max_distance: usize) -> Vec<Similar> {
+        let found = self.search(word, max_distance, false).into_iter();
+        found.map(|(distance, frequency, word)| Similar { distance, frequency, word }).collect()
     }
 
     /// Finds words within `max_distance` Damerau-Levenshtein (OSA) edits of
@@ -275,8 +342,18 @@ impl SpellerDict {
             char_start: 0,
             chars: Vec::new(),
             rows: vec![(0..=word.chars().count()).collect()],
+            pairs: Vec::new(),
             found: Vec::new(),
         };
+        for (wrong, right) in self.replacement_pairs.iter().filter(|_| !ignore_diacritics) {
+            let wrong: Vec<char> = wrong.to_lowercase().chars().collect();
+            let right: Vec<char> = right.to_lowercase().chars().collect();
+            let ends: Vec<usize> =
+                (wrong.len()..=search.word.len()).filter(|end| search.word[..*end].ends_with(&wrong)).collect();
+            if !ends.is_empty() && wrong != right {
+                search.pairs.push((wrong.len(), right, ends));
+            }
+        }
         if let Some(root) = self.words.root() {
             search.visit(root);
         }
@@ -299,6 +376,8 @@ struct SimilarSearch {
     chars: Vec<char>,
     /// For the start of the path up to each character, the distances to each start of the word.
     rows: Vec<Vec<usize>>,
+    /// Usual mistakes in the word: number of wrong characters, right characters, and all ends of the wrong ones.
+    pairs: Vec<(usize, Vec<char>, Vec<usize>)>,
     /// Distance, frequency and form.
     found: Vec<(usize, u8, String)>,
 }
@@ -307,7 +386,7 @@ impl SimilarSearch {
     fn visit(&mut self, node: Node) {
         if let Some(values) = Dictionary::values(node) {
             let distance = self.rows[self.chars.len()][self.word.len()];
-            if distance > 0 && distance <= self.max_distance {
+            if distance <= self.max_distance && self.chars != self.word {
                 let key = std::str::from_utf8(&self.key).expect("keys are valid UTF-8");
                 let (forms, frequency) = unpack(key, &Dictionary::first(values));
                 for form in forms {
@@ -374,9 +453,25 @@ impl SimilarSearch {
             }
             row[i] = distance;
         }
-        // the next row can also continue from the previous one, with swapped characters
-        row.iter().any(|distance| *distance <= max_distance)
-            || previous.iter().any(|distance| *distance < max_distance)
+        for (wrong_count, right, ends) in &self.pairs {
+            if !self.chars.ends_with(right) {
+                continue;
+            }
+            for end in ends {
+                let distance = self.rows[count - right.len()][end - wrong_count];
+                if distance < self.rows[count][*end] {
+                    self.rows[count][*end] = distance;
+                    // characters after it
+                    for i in end + 1..=self.word.len() {
+                        self.rows[count][i] = self.rows[count][i].min(self.rows[count][i - 1] + 1);
+                    }
+                }
+            }
+        }
+        // the next row can also continue from the previous one, with swapped characters or a usual mistake
+        let previous_max = if self.pairs.is_empty() { max_distance } else { max_distance + 1 };
+        self.rows[count].iter().any(|distance| *distance <= max_distance)
+            || self.rows[count - 1].iter().any(|distance| *distance < previous_max)
     }
 }
 
@@ -591,7 +686,7 @@ mod tests {
     #[test]
     fn known_words() {
         let words = [("Haus", 1), ("iPhone", 2), ("NATO", 3), ("gehen", 4), ("Weg", 1), ("weg", 9)];
-        let speller = SpellerDict::new(words.iter().copied(), false);
+        let speller = SpellerDict::new(words.iter().map(|(word, frequency)| (*word, *frequency, 0)), &HashMap::new());
         for word in ["Haus", "HAUS", "iPhone", "NATO", "gehen", "Gehen", "weg", "Weg"].iter() {
             assert!(speller.is_known(word), "{}", word);
         }
@@ -604,15 +699,32 @@ mod tests {
     #[test]
     fn compounds() {
         let words = ["Haus", "Tür", "Schlüssel", "Haustür", "Haustürschlüssel", "Hausschuh"];
-        let speller = SpellerDict::new(words.iter().map(|word| (*word, 0)), true);
+        let parts = ["haus", "tür"].iter().map(|part| (part.to_string(), compound::START | compound::MIDDLE)).collect();
+        let speller = SpellerDict::new(words.iter().map(|word| (*word, 0, COMPOUND_END)), &parts);
         assert!(speller.words.contains_key("hausschuh"));
         assert!(!speller.words.contains_key("haustür") && !speller.words.contains_key("haustürschlüssel"));
-        for word in words.iter() {
+        for word in words.iter().chain(&["Hausschlüssel", "HAUSTÜR"]) {
             assert!(speller.is_known(word), "{}", word);
         }
-        assert!(speller.is_known("Hausschlüssel") && !speller.is_known("hausschlüssel"));
-        assert_eq!(speller.suggest("Hausschlüsel", 2), ["Hausschlüssel"]);
-        assert_eq!(speller.suggest("Huasschlüssel", 2), ["Hausschlüssel"]);
+        for word in ["hausschlüssel", "Schlüsseltür", "HausTür"].iter() {
+            assert!(!speller.is_known(word), "{}", word);
+        }
+    }
+
+    #[test]
+    fn usual_mistakes() {
+        let words = [("Straße", 0), ("Straßen", 9), ("Stress", 9)];
+        let mut speller =
+            SpellerDict::new(words.iter().map(|(word, frequency)| (*word, *frequency, 0)), &HashMap::new());
+        speller.replacement_pairs = vec![("ss".to_string(), "ß".to_string())];
+        assert_eq!(speller.suggest("Strasse", 2), ["Straße", "Straßen", "Stress"]);
+    }
+
+    #[test]
+    fn flags_and_other_casings() {
+        let speller = SpellerDict::new([("iPhone", 3, LISTED), ("IPhone", 1, 0)].iter().copied(), &HashMap::new());
+        assert!(speller.is_known("iPhone") && speller.is_known("IPhone") && !speller.is_known("iphone"));
+        assert_eq!(speller.listed_start("iPhonehülle"), "iPhone".len());
     }
 
     #[test]
@@ -627,7 +739,7 @@ mod tests {
             ("the", 20),
             ("toe", 1),
         ];
-        let speller = SpellerDict::new(words.iter().copied(), false);
+        let speller = SpellerDict::new(words.iter().map(|(word, frequency)| (*word, *frequency, 0)), &HashMap::new());
         assert_eq!(speller.find_similar("Hauss", 1), ["Haus"]);
         assert_eq!(speller.find_similar("aus", 1), ["Maus", "Haus"]);
         assert_eq!(speller.find_similar("teh", 1), ["the"]);

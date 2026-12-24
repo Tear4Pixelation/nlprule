@@ -17,6 +17,8 @@ pub(crate) struct TextRuleContext {
     pub prev_last_token: Option<String>,
     /// The previous sentence looked like a numbered list item ("1. foo").
     pub prev_numbered_list: bool,
+    /// Matches of the rules which need the whole text, for all sentences.
+    pub text_suggestions: std::rc::Rc<Vec<Suggestion>>,
 }
 
 impl Default for TextRuleContext {
@@ -25,6 +27,7 @@ impl Default for TextRuleContext {
             is_only_sentence: false,
             prev_last_token: None,
             prev_numbered_list: false,
+            text_suggestions: Default::default(),
         }
     }
 }
@@ -387,10 +390,6 @@ pub(crate) fn word_repeat(sentence: &Sentence, lang: Option<&str>) -> Vec<Sugges
         if !ta.chars().all(char::is_alphabetic) || !ta.eq_ignore_ascii_case(tb) {
             continue;
         }
-        if lang == "en" && ta == tb {
-            // EnglishWordRepeatRule: only case-different repetitions
-            continue;
-        }
         // GermanWordRepeatRule.ignore: case-specific exceptions
         if lang == "de" && matches!((ta, tb), ("Sie", "sie") | ("sie", "Sie") | ("Waren", "waren") | ("waren", "Waren")) {
             continue;
@@ -468,9 +467,6 @@ pub(crate) fn text_family_ids(lang: Option<&str>) -> Vec<&'static str> {
             }
         }
     }
-    if lang == "en" {
-        out.push("EN_A_VS_AN");
-    }
     if lang == "ar" {
         out.push("ARABIC_QM_WHITESPACE");
         out.push("ARABIC_SC_WHITESPACE");
@@ -511,7 +507,6 @@ fn spelling_config(lang: &str) -> Option<SpellingRuleConfig> {
             id: "MORFOLOGIK_RULE_NL_NL",
             latin_script: true,
         },
-        // de: unknown words are accepted when they decompose into known parts
         "de" => SpellingRuleConfig {
             id: "GERMAN_SPELLER_RULE",
             latin_script: true,
@@ -635,8 +630,8 @@ fn spelling_ignored(word: &str, config: &SpellingRuleConfig) -> bool {
     false
 }
 
-/// Whether each part of a German word with hyphens is known.
-fn german_parts_known(word: &str, speller: &crate::rule::filter_data::SpellerDict) -> bool {
+/// Whether each part of a word with hyphens is known.
+pub(crate) fn parts_known(word: &str, speller: &crate::rule::filter_data::SpellerDict) -> bool {
     let parts: Vec<&str> = word.split('-').collect();
     // the first letter of any part can be in uppercase: "In-den-Tag-hinein-Leben"
     parts.len() > 1
@@ -699,7 +694,9 @@ pub(crate) fn morfologik_spelling(
         None => return Vec::new(),
     };
     let config = match spelling_config(lang) {
-        Some(c) => c,
+        // see `rule::german::speller`
+        Some(c) if lang != "de" => c,
+        Some(_) => return Vec::new(),
         None => return Vec::new(),
     };
 
@@ -810,15 +807,6 @@ pub(crate) fn morfologik_spelling(
         let word = word.as_str();
         let prohibited = speller.is_prohibited(word);
         if speller.is_known(word) && !prohibited {
-            continue;
-        }
-        // GermanSpellerRule accepts unknown words that decompose into
-        // dictionary parts (compounds): hyphen segments, or a greedy
-        // left-longest split with >=2 known parts of >=3 chars each.
-        if config.id == "GERMAN_SPELLER_RULE"
-            && !prohibited
-            && (german_parts_known(word, speller) || idx == 0 && speller.is_known(&word.to_lowercase()))
-        {
             continue;
         }
         // default options of Morfologik's `Speller`, which the dictionaries for nl and pt disable
@@ -1173,79 +1161,6 @@ pub(crate) fn arabic_punct_whitespace(sentence: &Sentence, lang: Option<&str>) -
     out
 }
 
-/// LT `AvsAnRule` (`EN_A_VS_AN`): a/an selection based on the sound of the
-/// following word, using LT's own det_a/det_an exception lists.
-pub(crate) fn a_vs_an(sentence: &Sentence, lang: Option<&str>) -> Vec<Suggestion> {
-    if lang != Some("en") {
-        return Vec::new();
-    }
-    let det_a: &std::collections::HashSet<String> = static_ref!(
-        std::collections::HashSet<String> = wordlist(
-            include_str!("builtin_data/en/det_a.txt"))
-            .into_iter()
-            .map(|w: &'static str| w.trim().to_lowercase())
-            .collect()
-    );
-    let det_an: &std::collections::HashSet<String> = static_ref!(
-        std::collections::HashSet<String> = wordlist(
-            include_str!("builtin_data/en/det_an.txt"))
-            .into_iter()
-            .map(|w: &'static str| w.trim().to_lowercase())
-            .collect()
-    );
-    let tokens: Vec<_> = sentence.iter().collect();
-    let mut out = Vec::new();
-    for i in 0..tokens.len().saturating_sub(1) {
-        let word = tokens[i].word().as_str();
-        let article = match word {
-            "a" | "A" => "an",
-            "an" | "An" => "a",
-            _ => continue,
-        };
-        let next_raw = tokens[i + 1].word().as_str();
-        let next = next_raw.trim_matches(|c: char| !c.is_alphanumeric());
-        let first = match next.chars().next() {
-            Some(c) => c,
-            None => continue,
-        };
-        if first.is_ascii_digit() {
-            // numbers: sound is ambiguous ("an 8" but "a 5")
-            continue;
-        }
-        let lower = next.to_lowercase();
-        let all_caps = next.chars().any(|c| c.is_alphabetic())
-            && next.chars().all(|c| !c.is_lowercase());
-        // hyphenated words ("one-time"): decide by the first segment
-        let first_segment = next.split(['-', '\u{2011}']).next().unwrap_or(next);
-        let seg_lower = first_segment.to_lowercase();
-        let needs_an = if det_an.contains(&lower) {
-            true
-        } else if det_a.contains(&lower) || det_a.contains(&seg_lower) {
-            false
-        } else if det_an.contains(&seg_lower) {
-            true
-        } else if all_caps {
-            // abbreviations: ambiguous sound
-            continue;
-        } else {
-            "aeiou".contains(first.to_ascii_lowercase())
-        };
-        if (word.eq_ignore_ascii_case("a") && needs_an)
-            || (word.eq_ignore_ascii_case("an") && !needs_an)
-        {
-            let start = tokens[i].span().start();
-            let end = tokens[i].span().end();
-            out.push(Suggestion::new(
-                "EN_A_VS_AN".to_string(),
-                "Use a different article.".to_string(),
-                Span::new(start.byte..end.byte, start.char..end.char),
-                vec![article.to_string()],
-            ));
-        }
-    }
-    out
-}
-
 // ---------------------------------------------------------------------------
 // Text-level builtin families (task-4), empirically aligned with the local
 // LT 6.5: per-language rule IDs, glue semantics for unpaired brackets
@@ -1362,21 +1277,6 @@ fn text_cfg(lang: &str) -> Option<TextCfg> {
         },
         // en has two rules: EN_UNPAIRED_BRACKETS (brackets) and
         // EN_UNPAIRED_QUOTES (straight quotes)
-        "en" => TextCfg {
-            unp: Some(UnpairedCfg {
-                brackets: true,
-                quotes: true,
-                guillemets: false,
-                bracket_id: "EN_UNPAIRED_BRACKETS",
-                quote_id: "EN_UNPAIRED_QUOTES",
-                glued_only: true,
-            }),
-            dbl: "DOUBLE_PUNCTUATION",
-            ws: false,
-            comma: cws,
-            comma_close_bracket: cws,
-            comma_open_bracket: cws,
-        },
         // de flags spaced brackets as UNPAIRED too (no glue rule) and has
         // a separate quotes rule id
         "de" => TextCfg {

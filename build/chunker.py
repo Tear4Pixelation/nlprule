@@ -7,8 +7,10 @@ E. g. https://github.com/apache/opennlp/blob/master/opennlp-tools/src/main/java/
 
 import json
 import struct
+import sys
 import zipfile
 from io import BytesIO
+from pathlib import Path
 from xml.etree import ElementTree
 
 
@@ -91,32 +93,30 @@ def read_model(stream):
     }
 
 
-def write_chunker(outfile, token_model_path, pos_model_path, chunk_model_path):
-    with zipfile.ZipFile(token_model_path, "r") as f:
-        token_model = read_model(BytesIO(f.read("token.model")))
+def read_part(lt_dir, jar, model, part):
+    """Reads a part of a model, which is an archive inside of a jar of LanguageTool."""
+    with zipfile.ZipFile(Path(lt_dir) / "libs" / jar) as archive:
+        with zipfile.ZipFile(BytesIO(archive.read(model))) as model_archive:
+            return BytesIO(model_archive.read(part))
 
-    with zipfile.ZipFile(pos_model_path, "r") as f:
-        pos_model = read_model(BytesIO(f.read("pos.model")))
 
-        tagdict = {}
+def write_chunker(outfile, lt_dir):
+    pos_jar = ("opennlp-postag-models.jar", "en-pos-maxent.bin")
+    tag_dictionary = {}
+    for entry in ElementTree.parse(read_part(lt_dir, *pos_jar, "tags.tagdict")).getroot().findall("entry"):
+        (token,) = entry.findall("token")
+        tag_dictionary[token.text] = entry.attrib["tags"].split()
 
-        tree = ElementTree.fromstring(f.read("tags.tagdict").decode("utf-8"))
-        for e in tree.findall("entry"):
-            children = e.findall("token")
-            assert len(children) == 1
+    chunker = {
+        "token_model": read_model(read_part(lt_dir, "opennlp-tokenize-models.jar", "en-token.bin", "token.model")),
+        "pos_model": read_model(read_part(lt_dir, *pos_jar, "pos.model")),
+        "pos_tagdict": tag_dictionary,
+        "chunk_model": read_model(read_part(lt_dir, "opennlp-chunk-models.jar", "en-chunker.bin", "chunker.model")),
+    }
+    with open(outfile, "w", encoding="utf-8") as file:
+        json.dump(chunker, file)
 
-            tagdict[children[0].text] = e.attrib["tags"].split()
 
-    with zipfile.ZipFile(chunk_model_path, "r") as f:
-        chunk_model = read_model(BytesIO(f.read("chunker.model")))
-
-    json.dump(
-        {
-            "token_model": token_model,
-            "pos_model": pos_model,
-            "pos_tagdict": tagdict,
-            "chunk_model": chunk_model,
-        },
-        open(outfile, "w"),
-        indent=4,
-    )
+if __name__ == "__main__":
+    # chunker.py <directory of LanguageTool> <chunker.json>
+    write_chunker(sys.argv[2], sys.argv[1])

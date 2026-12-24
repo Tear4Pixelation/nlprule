@@ -124,8 +124,8 @@ name = "check_server"
 required-features = ["bin"]
 
 [[bin]]
-name = "opennlp_to_chunker"
-required-features = ["bin"]
+name = "distill_chunker"
+required-features = ["compile", "bin"]
 
 [[bin]]
 name = "sizes"

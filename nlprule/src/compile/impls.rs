@@ -432,8 +432,21 @@ impl Rules {
             replace_rules: Vec::new(),
             exceptions: Default::default(),
             word_lists: Default::default(),
+            tables: Default::default(),
             index: Default::default(),
         }
+    }
+
+    /// Reads the rules written by `build/TableRuleExporter.java`. They replace those which `make_build_dirs.py` made from
+    /// the same lists.
+    pub(in crate::compile) fn read_tables(&mut self, text: &str) {
+        self.tables = crate::rule::tables::TableRule::read(text);
+        let tables = &self.tables;
+        self.rules.retain(|rule| {
+            let id = rule.id.to_string();
+            let category = id.split('/').next().unwrap_or_default();
+            !tables.iter().any(|table| table.id() == category)
+        });
     }
 
     /// Reads the word lists of the rules which are implemented in code, written by `build/JavaRuleExporter.java`.
@@ -560,33 +573,16 @@ pub(in crate::compile) struct ContextData {
     outcomes: Vec<usize>,
 }
 
-impl From<ModelData> for chunk::Model {
-    fn from(data: ModelData) -> Self {
-        let mut outcomes: Vec<usize> = Vec::new();
-        let mut parameters: Vec<f32> = Vec::new();
-
-        let pmap = data
-            .pmap
-            .into_iter()
-            .map(|(key, value)| {
-                assert_eq!(value.outcomes.len(), value.parameters.len());
-
-                let offset = outcomes.len();
-                let length = value.outcomes.len();
-
-                outcomes.extend(value.outcomes);
-                parameters.extend(value.parameters);
-
-                (chunk::hash::hash_str(&key), (offset, length))
-            })
-            .collect::<DefaultHashMap<_, _>>();
-
-        chunk::Model {
-            outcome_labels: data.outcome_labels,
-            outcomes,
-            parameters,
-            pmap,
-        }
+impl ModelData {
+    /// Converts a model of OpenNLP.
+    fn into_model(self) -> chunk::Model {
+        let mut features: Vec<_> = self.pmap.into_iter().collect();
+        features.sort_by(|first, second| first.0.cmp(&second.0));
+        let features = features.into_iter().map(|(feature, data)| {
+            let outcomes = data.outcomes.into_iter().map(|outcome| outcome as u8);
+            (chunk::hash(&[&feature]), outcomes.zip(data.parameters).collect())
+        });
+        chunk::Model::new(self.outcome_labels, features.collect(), false)
     }
 }
 
@@ -602,18 +598,20 @@ impl chunk::Chunker {
             chunk_model: ModelData,
         }
 
-        let chunk_data: ChunkData = serde_json::from_reader(reader)?;
+        let data: ChunkData = serde_json::from_reader(reader)?;
+        let pos_model = data.pos_model.into_model();
+        let tag_index = |tag: &String| pos_model.outcome_labels.iter().position(|label| label == tag);
+        let mut words: Vec<(u64, Vec<u8>)> = data
+            .pos_tagdict
+            .iter()
+            .map(|(word, tags)| (chunk::hash(&[word]), tags.iter().filter_map(tag_index).map(|tag| tag as u8).collect()))
+            .collect();
+        words.sort();
+        let (dictionary, _) = chunk::Table::new(&words);
         Ok(chunk::Chunker {
-            token_model: chunk::MaxentTokenizer {
-                model: chunk_data.token_model.into(),
-            },
-            pos_model: chunk::MaxentPosTagger {
-                model: chunk_data.pos_model.into(),
-                tagdict: chunk_data.pos_tagdict,
-            },
-            chunk_model: chunk::MaxentChunker {
-                model: chunk_data.chunk_model.into(),
-            },
+            token_model: chunk::MaxentTokenizer { model: data.token_model.into_model() },
+            pos_model: chunk::MaxentPosTagger { model: pos_model, dictionary },
+            chunk_model: chunk::MaxentChunker { model: data.chunk_model.into_model() },
         })
     }
 }
@@ -625,7 +623,7 @@ impl PosFilter {
 }
 
 impl Regex {
-    pub(in crate::compile) fn from_java_regex(
+    pub(crate) fn from_java_regex(
         java_regex_str: &str,
         full_match: bool,
         case_sensitive: bool,

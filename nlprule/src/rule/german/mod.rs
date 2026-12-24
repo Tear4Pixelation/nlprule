@@ -6,8 +6,16 @@
 mod agreement;
 mod case;
 mod chunker;
+mod dash;
+mod compounds;
+mod relative_clause;
+mod speller;
+mod streets;
 mod subject_verb_agreement;
 mod verb_agreement;
+mod words;
+
+pub(crate) use words::du_casing;
 
 use super::engine::composition::MatchSentence;
 use super::engine::AntiPattern;
@@ -30,11 +38,18 @@ pub(crate) struct Resources<'a> {
 /// Applies the German rules to a sentence.
 pub(crate) fn apply(sentence: &Sentence, resources: Resources) -> Vec<Suggestion> {
     let words = read_words(sentence);
-    let mut suggestions = agreement::noun_phrases(sentence, &words, resources);
+    // the speller first, so that other rules win for the same words
+    let mut suggestions = speller::apply(sentence, &words, resources);
+    suggestions.extend(agreement::noun_phrases(sentence, &words, resources));
     suggestions.extend(agreement::sentence_start(sentence, &words, resources));
     suggestions.extend(verb_agreement::apply(sentence, &words, resources));
     suggestions.extend(subject_verb_agreement::apply(sentence, &words, resources));
     suggestions.extend(case::apply(sentence, &words, resources));
+    suggestions.extend(dash::apply(&words));
+    suggestions.extend(relative_clause::apply(sentence, &words, resources));
+    suggestions.extend(words::word_repeat(sentence, &words, resources));
+    suggestions.extend(words::wieder_or_wider(&words));
+    suggestions.extend(words::compound_infinitive(sentence, &words, resources));
     suggestions
 }
 
@@ -138,7 +153,7 @@ fn read_words(sentence: &Sentence) -> Vec<Word> {
 
 /// Finds out which words a rule must ignore. The many exceptions are only checked if a rule wants to report
 /// something, which is rare.
-struct Immunization<'a, 's> {
+pub(crate) struct Immunization<'a, 's> {
     sentence: &'a Sentence<'s>,
     exceptions: &'a [Shared<AntiPattern>],
     immunized: OnceCell<Vec<bool>>,
@@ -146,14 +161,18 @@ struct Immunization<'a, 's> {
 
 impl<'a, 's> Immunization<'a, 's> {
     fn new(sentence: &'a Sentence<'s>, resources: Resources<'a>, rule: &str) -> Self {
+        Self::with_exceptions(sentence, resources.exceptions, rule)
+    }
+
+    pub fn with_exceptions(sentence: &'a Sentence<'s>, exceptions: &'a Exceptions, rule: &str) -> Self {
         Immunization {
             sentence,
-            exceptions: resources.exceptions.get(rule).map_or(&[], |list| list),
+            exceptions: exceptions.get(rule).map_or(&[], |list| list),
             immunized: OnceCell::new(),
         }
     }
 
-    fn contains(&self, index: usize) -> bool {
+    pub fn contains(&self, index: usize) -> bool {
         self.immunized.get_or_init(|| self.calculate())[index]
     }
 
