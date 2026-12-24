@@ -23,7 +23,7 @@ use crate::{
     rules::{Rules, RulesLangOptions},
     tokenizer::{
         chunk,
-        multiword::{MultiwordTagger, MultiwordTaggerFields},
+        multiword::{MultiwordList, MultiwordOptions, MultiwordTagger},
         tag::{Tagger, TaggerLangOptions},
         Tokenizer, TokenizerLangOptions,
     },
@@ -57,13 +57,13 @@ impl Tagger {
             .filter(|line| !line.starts_with('#'))
             .collect();
 
-        let parse = |line: &'t str| {
+        let parse = |line: &'t str, separators: &[char]| {
             // comments may be indented
             let line = line.trim_start();
             if line.starts_with('#') || line.is_empty() || removed.contains(line) {
                 return Vec::new();
             }
-            let mut parts = line.split('\t');
+            let mut parts = line.split(separators);
             match (parts.next(), parts.next(), parts.next()) {
                 (Some(word), Some(lemma), Some(tags)) if splits_tags => {
                     tags.split('+').map(|tag| (word, lemma, tag)).collect()
@@ -78,8 +78,10 @@ impl Tagger {
         };
         let mut lines = Vec::new();
         for text in texts {
+            // some lists of LanguageTool declare other separators
+            let separators = text.lines().filter_map(declared_separators).last().unwrap_or_else(|| vec!['\t']);
             // the parallel iterator does not remove "\r"
-            let parsed = text.par_lines().flat_map_iter(|line| parse(line.trim_end_matches('\r')));
+            let parsed = text.par_lines().flat_map_iter(|line| parse(line.trim_end_matches('\r'), &separators));
             lines.par_extend(parsed);
         }
         lines
@@ -94,6 +96,7 @@ impl Tagger {
     /// separated by tabs, to be removed from the tagger if present in the files from `paths`.
     ///
     /// * `splits_tags`: Whether a line can have several tags, separated by `+`.
+    /// * `rule_tags`: Tags which only rules add to words.
     ///
     /// Also returns all known words, sorted. The words do not have IDs yet, see [BuildInfo::word_ids].
     pub(in crate::compile) fn from_dumps<S1: AsRef<Path>, S2: AsRef<Path>>(
@@ -102,6 +105,7 @@ impl Tagger {
         common_words: &HashSet<String>,
         lang_options: TaggerLangOptions,
         splits_tags: bool,
+        rule_tags: &HashSet<String>,
     ) -> std::io::Result<(Self, WordList)> {
         let texts = Tagger::read_files(paths)?;
         let mut lines = Tagger::parse_lines(&texts, &Tagger::read_files(remove_paths)?, splits_tags);
@@ -114,6 +118,7 @@ impl Tagger {
         let mut tag_store: HashSet<&str> = lines.iter().map(|(_, _, tag)| *tag).collect();
         // add language specific special tags
         tag_store.extend(lang_options.extra_tags.iter().map(|x| x.as_str()));
+        tag_store.extend(rule_tags.iter().map(|x| x.as_str()));
 
         let punctuation = "!\"#$%&\\'()*+,-./:;<=>?@[\\]^_`{|}~";
         let mut words: Vec<&str> = lines.iter().map(|(word, _, _)| *word).collect();
@@ -180,63 +185,44 @@ impl Tagger {
     }
 }
 
+/// The separators in a line like `#separatorRegExp=[\t;]`
+fn declared_separators(line: &str) -> Option<Vec<char>> {
+    let declared = line.trim().strip_prefix("#separatorRegExp=")?;
+    let declared = declared.trim_start_matches('[').trim_end_matches(']');
+    let separators: Vec<_> = declared.replace("\\t", "\t").chars().filter(|char| *char != '\\').collect();
+    (!separators.is_empty()).then(|| separators)
+}
+
 impl MultiwordTagger {
-    pub(in crate::compile) fn from_dump<P: AsRef<Path>>(
-        dump: P,
-        info: &BuildInfo,
-    ) -> Result<Self, io::Error> {
-        let reader = BufReader::new(File::open(dump.as_ref())?);
-        let mut multiwords = Vec::new();
-
-        // some languages declare a custom separator e.g. `#separatorRegExp=[\t;]`
-        let mut separators: Vec<char> = vec!['\t'];
-
-        for line in reader.lines() {
-            let line = line?;
-
-            // the separator declaration must be checked before comment stripping
-            // (the line itself starts with '#')
-            if let Some(rest) = line.trim().strip_prefix("separatorRegExp=[") {
-                if let Some(end) = rest.strip_suffix(']') {
-                    // the declaration is a regex char class; translate `\t` to a tab
-                    separators = end
-                        .replace("\\t", "\t")
-                        .chars()
-                        .filter(|c| *c != '\\')
-                        .collect();
-                    if separators.is_empty() {
-                        separators = vec!['\t'];
-                    }
-                    continue;
-                }
-            }
-
-            // strip comments
-            let line = &line[..line.find('#').unwrap_or_else(|| line.len())].trim();
-            if line.is_empty() {
+    /// Reads the phrases like `MultiWordChunker` of LanguageTool.
+    pub(in crate::compile) fn from_dumps(phrases: &Path, ignored: &Path, language: &str) -> Result<Self, io::Error> {
+        let mut lists = Vec::new();
+        for options in MultiwordOptions::of(language) {
+            let path = if options.is_global { ignored } else { phrases };
+            if !path.exists() {
                 continue;
             }
-
-            // split at the first separator occurrence
-            let split = separators
-                .iter()
-                .filter_map(|sep| line.find(*sep).map(|idx| (idx, *sep)))
-                .min_by_key(|(idx, _)| *idx);
-
-            let (word, pos) = match split {
-                Some((idx, sep)) => (&line[..idx], &line[idx + sep.len_utf8()..]),
-                None => {
-                    log::warn!("skipping malformed multiword line: {:?}", line);
+            let mut separators = vec!['\t'];
+            let mut entries = Vec::new();
+            for line in BufReader::new(File::open(path)?).lines() {
+                let line = line?;
+                if let Some(declared) = declared_separators(&line) {
+                    separators = declared;
+                }
+                let line = line.split('#').next().unwrap_or("").trim();
+                if line.is_empty() {
                     continue;
                 }
-            };
-
-            let word: String = word.split_whitespace().collect::<Vec<_>>().join(" ");
-            let pos = info.tagger().id_tag(pos.trim()).to_owned_id();
-            multiwords.push((word, pos));
+                match (line.split_once(&separators[..]), options.tag) {
+                    (None, Some(tag)) => entries.push((line.to_string(), tag.to_string())),
+                    (Some((phrase, tag)), None) => entries.push((phrase.to_string(), tag.trim().to_string())),
+                    _ => log::warn!("skipping malformed multiword line: {:?}", line),
+                }
+            }
+            lists.push(MultiwordList::new(entries, options));
         }
 
-        Ok((MultiwordTaggerFields { multiwords }).into())
+        Ok(MultiwordTagger::new(lists, language))
     }
 }
 
@@ -479,7 +465,12 @@ impl Tokenizer {
         sentencizer: crate::tokenizer::sentences::SentenceSplitter,
         lang_options: TokenizerLangOptions,
     ) -> Result<Self, Error> {
-        let rules = super::parse_structure::read_disambiguation_rules(path);
+        let mut rules = super::parse_structure::read_disambiguation_rules(path.as_ref());
+        // the rules some languages share come after their own ones
+        let global_path = path.as_ref().with_file_name("disambiguation-global.xml");
+        if global_path.exists() {
+            rules.extend(super::parse_structure::read_disambiguation_rules(global_path));
+        }
         let mut errors: Vec<String> = Vec::new();
 
         let rules: Vec<_> = rules

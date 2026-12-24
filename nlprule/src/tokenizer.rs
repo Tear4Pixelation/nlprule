@@ -273,7 +273,11 @@ impl Tokenizer {
     /// Apply rule-based disambiguation to the tokens.
     /// This does not change the number of tokens, but can change the content arbitrarily.
     pub fn disambiguate<'t>(&'t self, sentence: IncompleteSentence<'t>) -> IncompleteSentence<'t> {
-        self.disambiguate_up_to_id(sentence, None)
+        let mut sentence = self.disambiguate_up_to_id(sentence, None);
+        if let Some(multiword_tagger) = self.multiword_tagger.as_ref().filter(|tagger| tagger.is_after_rules) {
+            multiword_tagger.apply(&mut sentence);
+        }
+        sentence
     }
 
     fn get_token_ranges<'t>(
@@ -399,7 +403,7 @@ impl Tokenizer {
             chunker.apply(&mut sentence);
         }
 
-        if let Some(multiword_tagger) = &self.multiword_tagger {
+        if let Some(multiword_tagger) = self.multiword_tagger.as_ref().filter(|tagger| !tagger.is_after_rules) {
             multiword_tagger.apply(&mut sentence);
         }
 
