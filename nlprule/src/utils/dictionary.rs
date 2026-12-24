@@ -78,8 +78,24 @@ pub(crate) struct Inflections {
     /// Word -> number of its class, see [encode_number].
     words: Dictionary,
     classes: Vec<Vec<(u32, u16)>>,
-    /// Number of bytes to remove from the end of the word (all if there are fewer), and what to append instead.
-    edits: Vec<(u16, String)>,
+    edits: Vec<Edit>,
+}
+
+/// How to get from one string to another.
+#[derive(Clone, Default, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+struct Edit {
+    /// Number of bytes to remove from the start, and what to put there instead (Polish "niebiała" -> "biały").
+    start: (u8, String),
+    /// Number of bytes to remove from the end (all if there are fewer), and what to append instead.
+    end: (u16, String),
+}
+
+impl Edit {
+    fn apply(&self, word: &str) -> String {
+        let kept_end = word.len().saturating_sub(self.end.0 as usize);
+        let kept = word.get(self.start.0 as usize..kept_end).unwrap_or("");
+        [&self.start.1, kept, &self.end.1].concat()
+    }
 }
 
 impl Inflections {
@@ -99,9 +115,7 @@ impl Inflections {
             self.classes[decode_number(&class) as usize].as_slice()
         });
         class.iter().map(move |(edit, tag)| {
-            let (cut, suffix) = &self.edits[*edit as usize];
-            let kept = word.len().saturating_sub(*cut as usize);
-            (format!("{}{}", &word[..kept], suffix), *tag)
+            (self.edits[*edit as usize].apply(word), *tag)
         })
     }
 }
@@ -143,20 +157,54 @@ mod build {
         }
     }
 
-    /// Computes the edit from one string to another.
-    fn edit<'a>(from: &str, to: &'a str) -> (u16, &'a str) {
-        let common: usize = from
-            .chars()
+    /// Longest prefix, in characters, which an edit adds or removes.
+    const MAX_PREFIX: usize = 4;
+    /// Number of characters which have to be common after a prefix.
+    const MIN_COMMON: usize = 3;
+
+    /// The number of bytes and characters which are the same at the start.
+    fn common_start(from: &str, to: &str) -> (usize, usize) {
+        from.chars()
             .zip(to.chars())
             .take_while(|(from_char, to_char)| from_char == to_char)
-            .map(|(char, _)| char.len_utf8())
-            .sum();
-        let cut = from.len() - common;
-        if common == 0 {
-            (u16::MAX, to)
-        } else {
-            let cut = u16::try_from(cut).expect("words are short");
-            (cut, &to[common..])
+            .fold((0, 0), |(bytes, chars), (char, _)| (bytes + char.len_utf8(), chars + 1))
+    }
+
+    /// The string without its first characters, for each possible prefix.
+    fn without_prefixes(text: &str) -> impl Iterator<Item = &str> {
+        text.char_indices().skip(1).take(MAX_PREFIX).map(move |(index, _)| &text[index..])
+    }
+
+    impl Edit {
+        pub(super) fn new(from: &str, to: &str) -> Self {
+            let (common, common_chars) = common_start(from, to);
+            // rests of both strings, and the number of common bytes and characters
+            let mut best = (from, to, common, common_chars);
+            if common_chars < MIN_COMMON {
+                let removed = without_prefixes(from).map(|rest| (rest, to));
+                let added = without_prefixes(to).map(|rest| (from, rest));
+                for (from_rest, to_rest) in removed.chain(added) {
+                    let (common, common_chars) = common_start(from_rest, to_rest);
+                    if common_chars >= MIN_COMMON && common_chars > best.3 {
+                        best = (from_rest, to_rest, common, common_chars);
+                    }
+                }
+            }
+            let (from_rest, to_rest, common, _) = best;
+            if common == 0 {
+                return Edit {
+                    start: Default::default(),
+                    end: (u16::MAX, to.to_string()),
+                };
+            }
+            let cut = |length: usize| u16::try_from(length).expect("words are short");
+            Edit {
+                start: (
+                    cut(from.len() - from_rest.len()) as u8,
+                    to[..to.len() - to_rest.len()].to_string(),
+                ),
+                end: (cut(from_rest.len() - common), to_rest[common..].to_string()),
+            }
         }
     }
 
@@ -201,7 +249,7 @@ mod build {
         /// Builds the inflections from words with one of their forms and its tag. All forms of a word have to follow
         /// each other.
         pub fn new(entries: &[(&str, &str, u16)]) -> Self {
-            let mut edit_ids: FastHashMap<(u16, &str), u32> = Default::default();
+            let mut edit_ids: FastHashMap<Edit, u32> = Default::default();
             let mut class_ids: FastHashMap<Vec<(u32, u16)>, u32> = Default::default();
             let mut counts: Vec<u32> = Vec::new();
             let mut words: Vec<(&str, u32)> = Vec::new();
@@ -212,7 +260,7 @@ mod build {
                     .iter()
                     .map(|(_, form, tag)| {
                         let next_id = edit_ids.len() as u32;
-                        (*edit_ids.entry(edit(word, form)).or_insert(next_id), *tag)
+                        (*edit_ids.entry(Edit::new(word, form)).or_insert(next_id), *tag)
                     })
                     .collect();
                 rest = &rest[end..];
@@ -236,9 +284,9 @@ mod build {
             for (class, id) in class_ids {
                 classes[numbers[id as usize] as usize] = class;
             }
-            let mut edits = vec![Default::default(); edit_ids.len()];
-            for ((cut, suffix), id) in edit_ids {
-                edits[id as usize] = (cut, suffix.to_string());
+            let mut edits = vec![Edit::default(); edit_ids.len()];
+            for (edit, id) in edit_ids {
+                edits[id as usize] = edit;
             }
 
             words.par_sort_unstable();
@@ -277,6 +325,9 @@ mod build {
                 ("stehst", vec![("stehen", 1)]),
                 ("ist", vec![("sein", 2), ("ist", 3)]),
                 ("Häuser", vec![("Haus", 4)]),
+                ("niebiała", vec![("biały", 5)]),
+                ("nieżółta", vec![("żółty", 5)]),
+                ("wielki", vec![("największy", 6), ("niewielki", 7)]),
                 ("", vec![("x", 1)]),
                 ("x", vec![("", 1)]),
             ];
@@ -292,7 +343,7 @@ mod build {
                 assert_eq!(inflections.get(word).collect::<Vec<_>>(), to_owned(forms));
             }
             assert_eq!(inflections.get("geh").len(), 0);
-            assert_eq!(inflections.classes.len(), 5);
+            assert_eq!(inflections.classes.len(), 7);
         }
 
         #[test]
