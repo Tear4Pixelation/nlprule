@@ -145,6 +145,7 @@ def make_options(info):
         "ignores_all_uppercase": is_set("ignore-all-uppercase", "true"),
         "ignores_camel_case": is_set("ignore-camel-case", "true"),
         "ignores_numbers": is_set("ignore-numbers", "true"),
+        "is_koi8": info.get("fsa.dict.encoding") == "koi8-r",
         "ignores_diacritics": is_set("ignore-diacritics", "true"),
         "equivalent_chars": info.get("equivalent-chars", ""),
         "replacement_pairs": info.get("replacement-pairs", ""),

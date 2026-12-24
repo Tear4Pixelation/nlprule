@@ -45,6 +45,16 @@ pub(crate) fn base_letter(char: char) -> char {
     }
 }
 
+/// The position of a letter in KOI8-R
+fn koi8(char: char) -> usize {
+    const LETTERS: &str = "ёЁюабцдефгхийклмнопярстужвьызшэщчъЮАБЦДЕФГХИЙКЛМНОПЯРСТУЖВЬЫЗШЭЩЧЪ";
+    if char.is_ascii() {
+        char as usize
+    } else {
+        LETTERS.chars().position(|letter| letter == char).map_or(char as usize, |index| 0x80 + index)
+    }
+}
+
 fn lowercase(char: char) -> char {
     char.to_lowercase().next().unwrap_or(char)
 }
@@ -70,6 +80,9 @@ pub(crate) struct OptionsSource {
     pub(super) ignores_camel_case: bool,
     pub(super) ignores_numbers: bool,
     pub(super) ignores_diacritics: bool,
+    /// Whether the dictionary has the encoding KOI8-R, so that its words are in a different order
+    #[serde(default)]
+    is_koi8: bool,
     /// Pairs like "b v,v b"
     equivalent_chars: String,
     /// Pairs like "x ch,ch x"
@@ -232,7 +245,11 @@ pub(super) fn similar_words(
     }
 
     let mut found = search.found;
-    found.sort_by_key(|candidate| candidate.weight);
+    if options.is_koi8 {
+        found.sort_by_cached_key(|candidate| (candidate.weight, candidate.word.chars().map(koi8).collect::<Vec<_>>()));
+    } else {
+        found.sort_by_key(|candidate| candidate.weight);
+    }
     let mut seen = std::collections::HashSet::new();
     found.retain(|candidate| candidate.word != word && seen.insert(candidate.word.clone()));
     found

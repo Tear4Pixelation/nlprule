@@ -574,7 +574,7 @@ fn capitalize(word: &str) -> String {
 fn is_tagged(token: &Token) -> bool {
     token.word().tags().iter().any(|reading| {
         let pos = reading.pos();
-        !matches!(pos.as_str(), "" | "UNKNOWN")
+        !matches!(pos.as_str(), "" | "UNKNOWN" | "SENT_END")
     })
 }
 
