@@ -321,7 +321,7 @@ impl JavaFilter {
 
 impl JClass {
     fn apply(&self, ctx: &mut FilterCtx) -> Option<JavaOutcome> {
-        let replacements = std::mem::take(&mut ctx.replacements);
+        let replacements = ctx.replacements.clone();
         match self {
             JClass::DateCheck {
                 lang,
@@ -3677,8 +3677,7 @@ fn interrogative_verb(ctx: &mut FilterCtx, replacements: Vec<String>) -> Option<
     } else if pmatches("R pers obj.*") {
         Some("V.* (imp) .*")
     } else if pmatches(".* 1 s") {
-        // extra participle suggestions below
-        None
+        Some("V .*(ind|cond).* 1 s")
     } else if pmatches(".* 2 s") {
         Some("V .*(ind|cond).* 2 s")
     } else if pmatches(".* 3( [mfe])? s") {
@@ -3697,59 +3696,71 @@ fn interrogative_verb(ctx: &mut FilterCtx, replacements: Vec<String>) -> Option<
     let separator = if pronoun_text.starts_with('-') { "" } else { "-" };
     let mut out: Vec<String> = Vec::new();
 
-    if pmatches(".* 1 s") {
-        // extra participle suggestions: "trompé-je", "trompè-je"
-        if let Some(synth) = ctx.synth {
-            let reading = verb
-                .word()
-                .tags()
-                .iter()
-                .find(|d| matches_full(&Regex::new("V .*".into()), d.pos().as_str()));
-            if let Some(data) = reading {
-                let re = Regex::new(r"V ppa [me] sp?".to_string());
-                let participles = synth.synthesize_regex(data.lemma().as_str(), &re);
-                if let Some(first) = participles.first() {
-                    if first.ends_with('é') {
-                        out.push(format!("{}{}{}", first, separator, pronoun_text));
-                        let stem: String = first.chars().take(first.chars().count() - 1).collect();
-                        out.push(format!("{}{}{}{}", stem, separator, "è", pronoun_text));
-                    }
-                }
+    // "trompe-je" -> "trompé-je"
+    if desired.map_or(false, |tags| tags.ends_with("1 s")) {
+        let is_verb = Regex::new("V .*".into());
+        let reading = verb.word().tags().iter().find(|reading| matches_full(&is_verb, reading.pos().as_str()));
+        let participles = match (ctx.synth, reading) {
+            (Some(synth), Some(reading)) => {
+                synth.synthesize_regex(reading.lemma().as_str(), &Regex::new(r"V ppa [me] sp?".into()))
+            }
+            _ => Vec::new(),
+        };
+        if let Some(stem) = participles.first().and_then(|participle| participle.strip_suffix('é')) {
+            out.extend(["é", "è"].iter().map(|ending| format!("{}{}{}{}", stem, ending, separator, pronoun_text)));
+        }
+    }
+    if let (Some(desired), Some(spelling), true) = (desired, ctx.data.spelling.as_ref(), out.is_empty()) {
+        let desired = Regex::new(desired.to_string());
+        let is_tagged = verb.word().tags().iter().any(|reading| !matches!(reading.pos().as_str(), "" | "UNKNOWN"));
+        let verb_text = verb.word().as_str();
+        let wrong_verb = if is_tagged { make_wrong_verb(verb_text) } else { verb_text.to_string() };
+        for candidate in spelling.corrections(&wrong_verb, ctx.tagger) {
+            let readings = crate::tokenizer::french::tags(ctx.tagger, &candidate);
+            if !readings.iter().any(|reading| matches_full(&desired, reading.pos().as_str())) {
+                continue;
+            }
+            let mut suggestion = format!("{}{}{}", candidate, separator, pronoun_text);
+            if suggestion.eq_ignore_ascii_case("peux-je") {
+                suggestion = preserve_case("puis-je", &suggestion);
+            }
+            match suggestion.strip_suffix("e-je") {
+                Some(stem) => out.extend([format!("{}é-je", stem), format!("{}è-je", stem)]),
+                None => out.push(suggestion),
             }
         }
-    } else if let Some(desired) = desired {
-        if let Some(speller) = ctx.data.speller.as_ref() {
-            let verb_text = verb.word().as_str();
-            let candidates: Vec<String> =
-                speller.find_similar_ignoring_diacritics(verb_text, 1);
-            let desired_re = Regex::new(desired.to_string());
-            for candidate in candidates {
-                let tags: Vec<String> = ctx
-                    .tagger
-                    .get_tags_with_options(&candidate, Some(false), Some(false))
-                    .map(|d| d.pos().as_str().to_string())
-                    .collect();
-                if tags.iter().any(|t| matches_full(&desired_re, t)) {
-                    let mut sugg = format!("{}{}{}", candidate, separator, pronoun_text);
-                    if sugg.eq_ignore_ascii_case("peux-je") {
-                        sugg = preserve_case("puis-je", &sugg);
-                    }
-                    if sugg.ends_with("e-je") {
-                        let stem = &sugg[..sugg.len() - 4];
-                        out.push(format!("{}é-je", stem));
-                        out.push(format!("{}è-je", stem));
-                    } else if !out.contains(&sugg) {
-                        out.push(sugg);
-                    }
-                }
-            }
-        }
+        let mut seen = HashSet::new();
+        out.retain(|suggestion| seen.insert(suggestion.clone()));
     }
 
     if out.is_empty() {
         keep(ctx, replacements)
     } else {
         keep(ctx, out)
+    }
+}
+
+/// `makeWrong` of `InterrogativeVerbFilter`, which is not the same as [make_wrong]
+fn make_wrong_verb(word: &str) -> String {
+    const PAIRS: [(char, char); 14] = [
+        ('a', 'ä'),
+        ('e', 'ë'),
+        ('i', 'í'),
+        ('o', 'ö'),
+        ('u', 'ü'),
+        ('é', 'ë'),
+        ('à', 'ä'),
+        ('è', 'ë'),
+        ('ù', 'ü'),
+        ('â', 'ä'),
+        ('ê', 'ë'),
+        ('î', 'ï'),
+        ('ô', 'ö'),
+        ('û', 'ü'),
+    ];
+    match PAIRS.iter().find(|(correct, _)| word.contains(*correct)) {
+        Some((correct, wrong)) => word.replace(*correct, &wrong.to_string()),
+        None => format!("{}-", word),
     }
 }
 
