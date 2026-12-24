@@ -682,6 +682,7 @@ pub struct DisambiguationMatch {
     pub no: usize,
     pub postag: Option<String>,
     pub postag_regexp: Option<String>,
+    pub postag_replace: Option<String>,
     /// Case conversion of the referenced token's text; accepted but unused.
     pub case_conversion: Option<String>,
     /// Element content: the literal text the referenced token must have.
