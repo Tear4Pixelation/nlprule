@@ -50,7 +50,7 @@ pub(crate) fn tagger_lang_options(lang_code: &str) -> Option<TaggerLangOptions> 
     TAGGER_LANG_OPTIONS.get(lang_code).cloned()
 }
 
-pub(crate) use regex::from_java_regex;
+pub(crate) use regex::{from_java_regex, normalize_classes};
 
 mod regex {
     use std::collections::HashMap;
@@ -310,6 +310,48 @@ mod regex {
         };
     }
 
+    /// Rewrites two things in character classes which only Java understands like this: `\p{Punct}` is only the
+    /// punctuation of ASCII, and a hyphen after a predefined class is no range, as in `[\p{Punct}-–]`.
+    pub fn normalize_classes(regex: &str) -> String {
+        const PUNCTUATION: &str = r"!-/:-@\[-`{-~";
+        let mut out = String::with_capacity(regex.len());
+        let mut depth = 0;
+        let mut rest = regex;
+        while let Some(char) = rest.chars().next() {
+            let mut length = char.len_utf8();
+            let mut is_predefined = false;
+            if char == '\\' {
+                length += rest[length..].chars().next().map_or(0, char::len_utf8);
+                is_predefined = depth > 0 && matches!(&rest[1..length], "s" | "S" | "d" | "D" | "w" | "W");
+                if matches!(&rest[1..length], "p" | "P") && rest[length..].starts_with('{') {
+                    length = rest.find('}').map_or(rest.len(), |end| end + 1);
+                    is_predefined = depth > 0;
+                }
+            }
+            let part = &rest[..length];
+            rest = &rest[length..];
+            match part {
+                "[" => depth += 1,
+                "]" if depth > 0 => {
+                    depth -= 1;
+                    // the end of a class inside of another one
+                    is_predefined = depth > 0;
+                }
+                _ => {}
+            }
+            match part {
+                r"\p{Punct}" if depth > 0 => out.push_str(PUNCTUATION),
+                r"\p{Punct}" => out.push_str(&format!("[{}]", PUNCTUATION)),
+                _ => out.push_str(part),
+            }
+            if is_predefined && rest.starts_with('-') && !rest.starts_with("-]") {
+                out.push_str("\\-");
+                rest = &rest[1..];
+            }
+        }
+        out
+    }
+
     /// Does a good effort of converting Java Regexes to regular expressions
     /// usable by `oniguruma` / `fancy-regex`.
     pub fn from_java_regex(
@@ -317,7 +359,7 @@ mod regex {
         case_sensitive: bool,
         full_match: bool,
     ) -> Result<String, Error> {
-        let mut regex = in_regex.to_owned();
+        let mut regex = normalize_classes(in_regex);
         // decode Java surrogate pairs (`\ud83c\udc00`) to astral code
         // points (`\u{1f000}`); regex-syntax rejects lone surrogates
         // (de KOMMA_ZWISCHEN emoji classes)
@@ -923,4 +965,22 @@ pub fn fast_regex(regex: &str) -> Option<::regex::Regex> {
         .case_insensitive(ignores_case)
         .build()
         .ok()
+}
+
+#[cfg(test)]
+mod class_tests {
+    use super::{from_java_regex, normalize_classes};
+    use crate::utils::regex::Regex;
+
+    #[test]
+    fn classes_are_like_in_java() {
+        assert_eq!(normalize_classes(r"[\w-–]\s-x[a-z]"), r"[\w\-–]\s-x[a-z]");
+        let regex = Regex::new(from_java_regex(r"[\p{Punct}-−–„&&[^!\.]]", true, true).unwrap());
+        for char in [",", "-", "–", "„", "?"] {
+            assert!(regex.is_match(char), "{}", char);
+        }
+        for char in ["!", ".", "«", "a"] {
+            assert!(!regex.is_match(char), "{}", char);
+        }
+    }
 }
