@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the tools, compiles languages and checks sentences with them, all in parallel.
-# Usage: [SIZES=1] scripts/try.sh <lang>...
+# Usage: [SIZES=1] [DATA=<directory of the build directories>] scripts/try.sh <lang>...
 # Results are in storage/slim: <lang>.<corpus>.jsonl for the examples of the rules (corpus), natural sentences
 # (tatoeba).
 set -u
@@ -33,7 +33,7 @@ for lang in "$@"; do
     (
         rm -f "$out/${lang}_rules.bin"
         started=$(date +%s)
-        env -u RAYON_NUM_THREADS "$out/compile" --build-dir "data/lang/$lang" --tokenizer-out "$out/${lang}_tokenizer.bin" \
+        env -u RAYON_NUM_THREADS "$out/compile" --build-dir "${DATA:-data/lang}/$lang" --tokenizer-out "$out/${lang}_tokenizer.bin" \
             --rules-out "$out/${lang}_rules.bin" > "$out/$lang.compile.log" 2>&1 || tail -3 "$out/$lang.compile.log"
         echo "$lang compiled in $(($(date +%s) - started)) s"
         check "$lang" corpus "storage/corpus/$lang.txt" &

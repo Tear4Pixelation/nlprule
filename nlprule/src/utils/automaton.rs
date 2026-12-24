@@ -116,6 +116,50 @@ impl Automaton {
 pub(crate) mod build {
     use super::Automaton;
     use std::collections::HashMap;
+    use std::hash::{BuildHasherDefault, Hasher};
+
+    /// A map with a hash function which is simple, but fast for millions of short keys.
+    pub type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+
+    #[derive(Default)]
+    pub struct FastHasher(u64);
+
+    impl FastHasher {
+        fn add(&mut self, value: u64) {
+            self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    impl Hasher for FastHasher {
+        fn write(&mut self, bytes: &[u8]) {
+            for chunk in bytes.chunks(8) {
+                let mut value = [0; 8];
+                value[..chunk.len()].copy_from_slice(chunk);
+                self.add(u64::from_le_bytes(value));
+            }
+        }
+
+        fn write_u8(&mut self, value: u8) {
+            self.add(value as u64);
+        }
+
+        fn write_u16(&mut self, value: u16) {
+            self.add(value as u64);
+        }
+
+        fn write_u32(&mut self, value: u32) {
+            self.add(value as u64);
+        }
+
+        fn write_usize(&mut self, value: usize) {
+            self.add(value as u64);
+        }
+
+        fn finish(&self) -> u64 {
+            // the map uses the highest and the lowest bits
+            self.0 ^ self.0 >> 32
+        }
+    }
 
     /// Target of an edge at the end of an entry.
     const END: u32 = u32::MAX;
@@ -124,22 +168,27 @@ pub(crate) mod build {
     pub struct Builder {
         bytes: Vec<u8>,
         /// Edges of each finished node -> its position.
-        finished: HashMap<Vec<(u8, u32)>, u32>,
+        finished: FastHashMap<Vec<(u8, u32)>, u32>,
         /// The nodes on the path of the last entry. The target of the last edge of each node is not known yet.
         open: Vec<Vec<(u8, u32)>>,
+        /// Empty nodes to use again.
+        unused: Vec<Vec<(u8, u32)>>,
         last: Vec<u8>,
     }
 
-    impl Builder {
-        pub fn new() -> Self {
+    impl Default for Builder {
+        fn default() -> Self {
             Builder {
                 bytes: Vec::new(),
-                finished: HashMap::new(),
+                finished: Default::default(),
                 open: vec![Vec::new()],
+                unused: Vec::new(),
                 last: Vec::new(),
             }
         }
+    }
 
+    impl Builder {
         /// Adds an entry.
         ///
         /// # Panics
@@ -162,24 +211,27 @@ pub(crate) mod build {
             self.close(common);
             for label in &entry[common..] {
                 self.open.last_mut().unwrap().push((*label, END));
-                self.open.push(Vec::new());
+                self.open.push(self.unused.pop().unwrap_or_default());
             }
             // the last edge points to the end instead of to a node
-            self.open.pop();
-            self.last = entry.to_vec();
+            self.unused.extend(self.open.pop());
+            self.last.clear();
+            self.last.extend_from_slice(entry);
         }
 
         /// Finishes all nodes after the one at this depth.
         fn close(&mut self, depth: usize) {
             while self.open.len() > depth + 1 {
-                let node = self.open.pop().unwrap();
-                let position = self.write(node);
+                let mut node = self.open.pop().unwrap();
+                let position = self.write(&node);
+                node.clear();
+                self.unused.push(node);
                 self.open.last_mut().unwrap().last_mut().unwrap().1 = position;
             }
         }
 
-        fn write(&mut self, node: Vec<(u8, u32)>) -> u32 {
-            if let Some(position) = self.finished.get(&node) {
+        fn write(&mut self, node: &[(u8, u32)]) -> u32 {
+            if let Some(position) = self.finished.get(node) {
                 return *position;
             }
             let position = self.bytes.len() as u32;
@@ -194,7 +246,7 @@ pub(crate) mod build {
                 }
                 self.bytes.push(value as u8);
             }
-            self.finished.insert(node, position);
+            self.finished.insert(node.to_vec(), position);
             position
         }
 
@@ -204,7 +256,7 @@ pub(crate) mod build {
             }
             self.close(0);
             let node = self.open.pop().unwrap();
-            let root = self.write(node);
+            let root = self.write(&node);
             Automaton {
                 bytes: self.bytes,
                 root,
@@ -220,7 +272,7 @@ mod tests {
     #[test]
     fn entries() {
         let entries = ["a0", "ab0", "abc0", "abd0", "b0", "bc0", "bd0"];
-        let mut builder = Builder::new();
+        let mut builder = Builder::default();
         for entry in &entries {
             builder.insert(entry.as_bytes());
         }
@@ -241,6 +293,6 @@ mod tests {
 
     #[test]
     fn empty() {
-        assert!(Builder::new().finish().root().is_none());
+        assert!(Builder::default().finish().root().is_none());
     }
 }

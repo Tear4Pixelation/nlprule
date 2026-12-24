@@ -31,86 +31,60 @@ use crate::{
     utils::{
         codec::{BitMask, Shared},
         dictionary::Inflections,
-        parallelism::MaybeParallelRefIterator,
         regex::Regex,
     },
 };
 
-use super::{parse_structure::BuildInfo, Error};
+use super::{parse_structure::BuildInfo, word_list::WordList, Error};
+use rayon::prelude::*;
 
 impl Tagger {
-    fn get_lines<S1: AsRef<Path>, S2: AsRef<Path>>(
-        paths: &[S1],
-        remove_paths: &[S2],
+    /// Reads files, without those that do not exist.
+    fn read_files<P: AsRef<Path>>(paths: &[P]) -> io::Result<Vec<String>> {
+        let existing = paths.iter().filter(|path| path.as_ref().exists());
+        existing.map(|path| fs_err::read_to_string(path.as_ref())).collect()
+    }
+
+    /// Word, lemma and tag of each line.
+    fn parse_lines<'t>(
+        texts: &'t [String],
+        removed_texts: &[String],
         splits_tags: bool,
-    ) -> std::io::Result<Vec<(String, String, String)>> {
-        let mut output = Vec::new();
-        let mut disallowed: HashSet<String> = HashSet::new();
+    ) -> Vec<(&'t str, &'t str, &'t str)> {
+        let removed: HashSet<&str> = removed_texts
+            .iter()
+            .flat_map(|text| text.lines())
+            .filter(|line| !line.starts_with('#'))
+            .collect();
 
-        for path in remove_paths {
-            if !path.as_ref().exists() {
-                continue;
+        let parse = |line: &'t str, separators: &[char]| {
+            // comments may be indented
+            let line = line.trim_start();
+            if line.starts_with('#') || line.is_empty() || removed.contains(line) {
+                return Vec::new();
             }
-            let file = File::open(path.as_ref())?;
-            let reader = std::io::BufReader::new(file);
-
-            for line in reader.lines() {
-                let line = line?;
-                if line.starts_with('#') {
-                    continue;
+            let mut parts = line.split(separators);
+            match (parts.next(), parts.next(), parts.next()) {
+                (Some(word), Some(lemma), Some(tags)) if splits_tags => {
+                    tags.split('+').map(|tag| (word, lemma, tag)).collect()
                 }
-
-                disallowed.insert(line.to_string());
-            }
-        }
-
-        for path in paths {
-            if !path.as_ref().exists() {
-                continue;
-            }
-            let file = File::open(path.as_ref())?;
-            let reader = std::io::BufReader::new(file);
-
-            // some lists of LanguageTool declare other separators
-            let mut separators = vec!['\t'];
-
-            for line in reader.lines() {
-                let line = line?;
-                // comments may be indented
-                let line = line.trim_start();
-                if let Some(declared) = declared_separators(line) {
-                    separators = declared;
-                }
-                if line.starts_with('#') || line.is_empty() {
-                    continue;
-                }
-
-                if disallowed.contains(line) {
-                    continue;
-                }
-
-                let parts: Vec<_> = line.split(&separators[..]).collect();
-
-                if parts.len() < 3 {
+                (Some(word), Some(lemma), Some(tag)) => vec![(word, lemma, tag)],
+                _ => {
                     // tolerate malformed lines (e.g. word without tag)
                     log::warn!("skipping malformed dictionary line: {:?}", line);
-                    continue;
-                }
-
-                let word = parts[0].to_string();
-                let inflection = parts[1].to_string();
-
-                if splits_tags {
-                    for tag in parts[2].split('+') {
-                        output.push((word.clone(), inflection.clone(), tag.to_string()));
-                    }
-                } else {
-                    output.push((word, inflection, parts[2].to_string()));
+                    Vec::new()
                 }
             }
+        };
+        let mut lines = Vec::new();
+        for text in texts {
+            // some lists of LanguageTool declare other separators
+            let separators = text.lines().filter_map(declared_separators).last().unwrap_or_else(|| vec!['\t']);
+            // the parallel iterator does not remove "\r"
+            let parsed = text.par_lines().flat_map_iter(|line| parse(line.trim_end_matches('\r'), &separators));
+            lines.par_extend(parsed);
         }
-
-        Ok(output)
+        lines
     }
 
     /// Creates a tagger from raw files.
@@ -132,45 +106,28 @@ impl Tagger {
         lang_options: TaggerLangOptions,
         splits_tags: bool,
         rule_tags: &HashSet<String>,
-    ) -> std::io::Result<(Self, Vec<String>)> {
-        let mut tag_store = HashSet::new();
-        let mut word_store = HashSet::new();
+    ) -> std::io::Result<(Self, WordList)> {
+        let texts = Tagger::read_files(paths)?;
+        let mut lines = Tagger::parse_lines(&texts, &Tagger::read_files(remove_paths)?, splits_tags);
+        // some exported dictionaries contain inflection-only rows with
+        // an empty surface form (e.g. crh); LT's loader ignores them
+        lines.retain(|(word, _, _)| !word.is_empty());
+        // the readings of a word have to keep their order
+        lines.par_sort_by(|(word, _, _), (other_word, _, _)| word.cmp(other_word));
 
+        let mut tag_store: HashSet<&str> = lines.iter().map(|(_, _, tag)| *tag).collect();
         // add language specific special tags
         tag_store.extend(lang_options.extra_tags.iter().map(|x| x.as_str()));
         tag_store.extend(rule_tags.iter().map(|x| x.as_str()));
 
-        let lines = Tagger::get_lines(paths, remove_paths, splits_tags)?;
-
-        let punct = "!\"#$%&\\'()*+,-./:;<=>?@[\\]^_`{|}~";
-        for i in 0..punct.len() {
-            word_store.insert(&punct[i..(i + 1)]);
-        }
-
-        word_store.extend(common_words.iter().map(|x| x.as_str()));
-
-        for (word, inflection, tag) in lines.iter() {
-            // some exported dictionaries contain inflection-only rows with
-            // an empty surface form (e.g. crh); LT's loader ignores them
-            if word.is_empty() {
-                continue;
-            }
-            word_store.insert(word);
-            if !inflection.is_empty() {
-                word_store.insert(inflection);
-            }
-            tag_store.insert(tag);
-        }
-
-        // the empty string must not be part of any wordlist
-        assert!(!word_store.contains(""));
-
-        // word store ids should be consistent across runs
-        let mut word_store: Vec<_> = word_store.into_iter().collect();
-        word_store.sort_unstable();
-
-        // add special empty string to wordlist, must be the first element to have id 0
-        word_store.insert(0, "");
+        let punctuation = "!\"#$%&\\'()*+,-./:;<=>?@[\\]^_`{|}~";
+        let mut words: Vec<&str> = lines.iter().map(|(word, _, _)| *word).collect();
+        words.dedup();
+        let lemmas: HashSet<&str> = lines.par_iter().map(|(_, lemma, _)| *lemma).collect();
+        words.extend(lemmas);
+        words.extend((0..punctuation.len()).map(|i| &punctuation[i..(i + 1)]));
+        words.extend(common_words.iter().map(|word| word.as_str()));
+        let words = WordList::new(words);
 
         // tag store ids should be consistent across runs
         let mut tag_store: Vec<String> = tag_store
@@ -208,28 +165,18 @@ impl Tagger {
             tag_store.insert(i, special_pos.to_string());
         }
 
-        let words: Vec<String> = word_store.into_iter().map(|word| word.to_string()).collect();
         let tag_store: BiMap<_, _> = tag_store
             .iter()
             .enumerate()
             .map(|(i, x)| (x.to_string(), PosIdInt::from_value_unchecked(i as u16)))
             .collect();
 
-        let mut readings: HashMap<&str, Vec<(String, u16)>> = HashMap::new();
-        for (word, lemma, tag) in lines.iter().filter(|(word, _, _)| !word.is_empty()) {
-            let pos = tag_store.get_by_left(tag).unwrap();
-            readings
-                .entry(word)
-                .or_default()
-                .push((lemma.clone(), pos.value()));
-        }
+        let tag_ids: HashMap<&str, u16> = tag_store.iter().map(|(tag, id)| (tag.as_str(), id.value())).collect();
+        let entries: Vec<_> = lines.par_iter().map(|(word, lemma, tag)| (*word, *lemma, tag_ids[tag])).collect();
+        drop(lines);
 
         let tagger = Tagger {
-            readings: Inflections::new(
-                readings
-                    .into_iter()
-                    .map(|(word, readings)| (word.to_string(), readings)),
-            ),
+            readings: Inflections::new(&entries),
             word_ids: Default::default(),
             tag_store,
             lang_options,
@@ -290,11 +237,11 @@ impl TextMatcher {
                 matcher.empty_always_false.hash(&mut hasher);
                 let matcher_hash = hasher.finish();
 
-                let words = match info.mut_regex_cache().get(&matcher_hash) {
+                let words = match info.matched_words().get(&matcher_hash) {
                     Some(words) => words.clone(),
                     None => {
                         let words = Self::matching_words(&matcher, regex, info);
-                        info.mut_regex_cache().insert(matcher_hash, words.clone());
+                        info.matched_words().insert(matcher_hash, words.clone());
                         words
                     }
                 };
@@ -312,45 +259,27 @@ impl TextMatcher {
         // this cutoff is pretty arbitrary but without any threshold the size of some sets blows up
         // the vast majority of regexes matches less than 100 strings from manual inspection
         const MAX_WORDS: usize = 100;
-        /// Matching stops after this many words if there are too many matches already
-        const CHUNK_SIZE: usize = 1 << 16;
 
-        let is_match = |index: &u32| matcher.is_match(info.word(*index), None, None);
+        let is_match = |word: &str| matcher.is_match(word, None, None);
 
         // a regex which only matches a few texts can be looked up instead of matching every word against the regex
         if let Some(literals) = matching_texts(regex.as_str()).filter(|_| !matcher.negate) {
             let mut words: Vec<_> = literals
                 .iter()
                 .flat_map(|word| info.words_ignoring_case(word))
-                .copied()
-                .filter(is_match)
+                .filter(|index| is_match(info.words().get(*index)))
                 .collect();
             words.sort_unstable();
             words.dedup();
             return Some(words).filter(|words| words.len() <= MAX_WORDS);
         }
 
-        let fast_regex = super::utils::fast_regex(regex.as_str());
-        let mut words = Vec::new();
-        for chunk in info.word_indices().chunks(CHUNK_SIZE) {
-            words.extend(
-                chunk
-                    .maybe_par_iter()
-                    .map(|index| *index)
-                    .filter(|index| match &fast_regex {
-                        // the matcher treats some words differently, e.g. empty ones
-                        Some(regex) => {
-                            regex.is_match(info.word(*index)) != matcher.negate && is_match(index)
-                        }
-                        None => is_match(index),
-                    })
-                    .collect::<Vec<u32>>(),
-            );
-            if words.len() > MAX_WORDS {
-                return None;
+        if !matcher.negate {
+            if let Some(words) = info.words().matching(regex.as_str(), MAX_WORDS, is_match) {
+                return words;
             }
         }
-        Some(words)
+        info.words().filter(MAX_WORDS, is_match)
     }
 }
 

@@ -21,7 +21,7 @@ for old, new in zip(before, after):
     old_hits, new_hits = ({tuple(hit) for hit in result["hits"]} for result in (old, new))
     changed_sentences += old_hits != new_hits
     for kind, hits in (("lost", old_hits - new_hits), ("gained", new_hits - old_hits)):
-        for rule, start, end, replacement in sorted(hits):
+        for rule, start, end, replacement, *_ in sorted(hits):
             marked = old["text"].encode()[start:end].decode(errors="replace")
             changes[kind][rule].append(f"{old['text']}  [{marked}] -> [{replacement}]")
 print(f"{len(before)}/{len(after)} sentences, {changed_sentences} changed")
