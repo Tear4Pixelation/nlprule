@@ -47,6 +47,7 @@ env_logger = { version = "0.8", optional = true }
 
 # needed for compilation
 regex = { version = "1", optional = true }
+regex-automata = { version = "0.4", optional = true, default-features = false, features = ["std", "syntax", "unicode", "hybrid"] }
 regex-syntax = { version = "0.6", optional = true }
 serde-xml-rs = { version = "0.4", optional = true }
 xml-rs = { version = "0.8", optional = true }
@@ -85,6 +86,7 @@ regex-all-test = ["regex-onig", "regex-fancy"]
 bin = ["clap", "env_logger"]
 compile = [
     "regex",
+    "regex-automata",
     "regex-syntax",
     "serde-xml-rs",
     "xml-rs",
