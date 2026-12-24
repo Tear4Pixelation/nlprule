@@ -1,426 +1,297 @@
-//! A Chunker ported from [OpenNLP](https://opennlp.apache.org/).
+//! The chunker of LanguageTool for English: ports of the maximum entropy tokenizer, part-of-speech tagger and chunker
+//! of [OpenNLP](https://opennlp.apache.org/) (Apache License 2.0) and of LanguageTool's `EnglishChunker` and
+//! `EnglishChunkFilter` (LGPL 2.1 or later).
 
-use half::bf16;
 use serde::{Deserialize, Serialize};
-use std::hash::{Hash, Hasher};
-use std::{cmp::Ordering, collections::BinaryHeap};
+use serde_bytes::ByteBuf;
+use std::collections::HashMap;
 
-use crate::types::{DefaultHashMap, DefaultHasher, IncompleteSentence};
+use crate::types::IncompleteSentence;
 
-fn softmax(vec: &mut Vec<f32>) {
-    for x in vec.iter_mut() {
-        *x = x.exp();
+/// The hash of a feature. Features are only known by their hash, see [Table].
+pub(crate) fn hash(parts: &[&str]) -> u64 {
+    // FNV-1a, and a multiplication so that the upper bits, which are used, depend on all bytes
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in parts.iter().flat_map(|part| part.bytes()) {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
     }
-
-    let sum = vec.iter().fold(0., |a, b| a + b);
-    for x in vec.iter_mut() {
-        *x /= sum;
-    }
+    (hash ^ (hash >> 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15)
 }
 
-#[derive(Debug, Clone)]
-struct Sequence<'a> {
-    outcomes: Vec<&'a str>,
-    probs: Vec<f32>,
-    log_prob: f32,
-}
-
-impl<'a> Eq for Sequence<'a> {}
-
-impl<'a> PartialEq for Sequence<'a> {
-    fn eq(&self, other: &Self) -> bool {
-        other.outcomes == self.outcomes
-    }
-}
-
-impl<'a> Ord for Sequence<'a> {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.partial_cmp(&other).unwrap()
-    }
-}
-
-impl<'a> PartialOrd for Sequence<'a> {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        other.log_prob.partial_cmp(&self.log_prob)
-    }
-}
-
-impl<'a> Default for Sequence<'a> {
-    fn default() -> Self {
-        Sequence {
-            outcomes: Vec::new(),
-            probs: Vec::new(),
-            log_prob: 0.,
-        }
-    }
-}
-
-impl<'a> Sequence<'a> {
-    fn new(outcomes: Vec<&'a str>, probs: Vec<f32>) -> Self {
-        let log_prob = probs.iter().fold(0., |a, b| a + b.ln());
-        Sequence {
-            outcomes,
-            probs,
-            log_prob,
-        }
-    }
-
-    #[inline]
-    fn outcomes(&self) -> &[&'a str] {
-        &self.outcomes
-    }
-
-    #[inline]
-    pub fn probs(&self) -> &[f32] {
-        &self.probs
-    }
-}
-
-pub(crate) mod hash {
-    use std::{
-        collections::hash_map::DefaultHasher,
-        hash::{Hash, Hasher},
-    };
-
-    pub fn hash_str(string: &str) -> u64 {
-        let mut hasher = DefaultHasher::new();
-        string.hash(&mut hasher);
-        hasher.finish()
-    }
-
-    pub fn hash_slice(slice: &[&str]) -> u64 {
-        let mut hasher = DefaultHasher::new();
-        for s in slice.iter() {
-            hasher.write(s.as_bytes());
-        }
-        // This is intentional.
-        // See https://doc.rust-lang.org/stable/src/core/hash/mod.rs.html#598-603
-        "".hash(&mut hasher);
-        hasher.finish()
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn same_hash_if_same_join() {
-            let arr = &["ab", "cde", "fg"];
-            let string = "abcdefg";
-
-            assert_eq!(hash_slice(arr), hash_str(string));
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-struct ModelFields {
-    outcome_labels: Vec<String>,
-    pmap: Vec<(u64, u8)>,
+/// Texts mapped to sets of outcomes. The texts are stored as hashes of `KEY_BITS` bits, so an unknown text is found
+/// with a small probability.
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(from = "TableFields", into = "TableFields")]
+pub(crate) struct Table {
+    /// sorted
+    keys: Vec<u32>,
+    /// for each key the first index of its outcomes, and at the end the number of outcomes
+    starts: Vec<u32>,
     outcomes: Vec<u8>,
-    parameters: Vec<bf16>,
 }
 
-impl From<Model> for ModelFields {
-    fn from(model: Model) -> Self {
-        let mut pmap: Vec<_> = model.pmap.into_iter().collect();
-        pmap.sort_by_key(|(_, (offset, _))| *offset);
+const KEY_BITS: u32 = 28;
 
-        let pmap = pmap
-            .into_iter()
-            .map(|(key, (_, length))| {
-                assert!(length <= u8::MAX as usize);
-                (key, length as u8)
-            })
-            .collect();
+fn key(hash: u64) -> u32 {
+    (hash >> (64 - KEY_BITS)) as u32
+}
 
-        let outcomes = model
-            .outcomes
-            .into_iter()
-            .map(|outcome| {
-                assert!(outcome <= u8::MAX as usize);
-                outcome as u8
-            })
-            .collect();
-        let parameters = model.parameters.into_iter().map(bf16::from_f32).collect();
+impl Table {
+    fn find(&self, hash: u64) -> Option<std::ops::Range<usize>> {
+        let index = self.keys.binary_search(&key(hash)).ok()?;
+        Some(self.starts[index] as usize..self.starts[index + 1] as usize)
+    }
 
-        ModelFields {
-            outcome_labels: model.outcome_labels,
-            pmap,
-            outcomes,
-            parameters,
+    /// Creates a table, also returns the order of the values. Of entries with the same key only the first one is kept.
+    #[allow(dead_code)] // used in compile module
+    pub(crate) fn new(entries: &[(u64, Vec<u8>)]) -> (Table, Vec<usize>) {
+        let mut order: Vec<usize> = (0..entries.len()).collect();
+        order.sort_by_key(|index| key(entries[*index].0));
+        order.dedup_by_key(|index| key(entries[*index].0));
+        let mut table = Table { starts: vec![0], ..Table::default() };
+        for index in &order {
+            table.keys.push(key(entries[*index].0));
+            table.outcomes.extend(&entries[*index].1);
+            table.starts.push(table.outcomes.len() as u32);
+        }
+        (table, order)
+    }
+}
+
+/// The keys sorted by their hash, as differences whose bytes are stored separately, which compresses better.
+#[derive(Serialize, Deserialize)]
+struct TableFields {
+    key_bytes: [ByteBuf; 4],
+    counts: ByteBuf,
+    outcomes: ByteBuf,
+}
+
+impl From<Table> for TableFields {
+    fn from(table: Table) -> Self {
+        let mut key_bytes: [Vec<u8>; 4] = Default::default();
+        let mut previous = 0;
+        for key in &table.keys {
+            for (bytes, byte) in key_bytes.iter_mut().zip((key - previous).to_le_bytes().iter()) {
+                bytes.push(*byte);
+            }
+            previous = *key;
+        }
+        let [first, second, third, fourth] = key_bytes;
+        TableFields {
+            key_bytes: [first.into(), second.into(), third.into(), fourth.into()],
+            counts: table.starts.windows(2).map(|pair| (pair[1] - pair[0]) as u8).collect::<Vec<_>>().into(),
+            outcomes: table.outcomes.into(),
         }
     }
 }
 
-impl From<ModelFields> for Model {
-    fn from(data: ModelFields) -> Self {
-        let mut pmap = DefaultHashMap::new();
-        let mut offset = 0;
-
-        for (key, length) in data.pmap {
-            pmap.insert(key, (offset, length as usize));
-
-            offset += length as usize;
+impl From<TableFields> for Table {
+    fn from(fields: TableFields) -> Self {
+        let mut keys = Vec::with_capacity(fields.counts.len());
+        let mut starts = Vec::with_capacity(fields.counts.len() + 1);
+        starts.push(0);
+        let (mut key, mut start) = (0u32, 0u32);
+        for (i, count) in fields.counts.iter().enumerate() {
+            let byte = |plane: usize| fields.key_bytes[plane].get(i).copied().unwrap_or(0);
+            key = key.wrapping_add(u32::from_le_bytes([byte(0), byte(1), byte(2), byte(3)]));
+            keys.push(key);
+            start += u32::from(*count);
+            starts.push(start);
         }
-
-        let outcomes = data
-            .outcomes
-            .into_iter()
-            .map(|outcome| outcome as usize)
-            .collect();
-        let parameters = data
-            .parameters
-            .into_iter()
-            .map(|parameter| parameter.to_f32())
-            .collect();
-
-        Model {
-            outcome_labels: data.outcome_labels,
-            pmap,
-            outcomes,
-            parameters,
-        }
+        Table { keys, starts, outcomes: fields.outcomes.into_vec() }
     }
 }
 
+/// A maximum entropy model.
 #[derive(Serialize, Deserialize, Clone)]
-#[serde(from = "ModelFields", into = "ModelFields")]
 pub(crate) struct Model {
     pub(crate) outcome_labels: Vec<String>,
-    pub(crate) outcomes: Vec<usize>,
-    pub(crate) parameters: Vec<f32>,
-    pub(crate) pmap: DefaultHashMap<u64, (usize, usize)>,
+    pub(crate) features: Table,
+    /// a weight for each outcome of `features`, see [Model::weight]
+    pub(crate) weights: ByteBuf,
+    pub(crate) scale: f32,
 }
 
 impl Model {
-    fn eval(&self, context: &[u64]) -> Vec<f32> {
-        let mut prior =
-            vec![(1. / (self.outcome_labels.len() as f32)).ln(); self.outcome_labels.len()];
-
-        for (offset, length) in context.iter().filter_map(|x| self.pmap.get(&x)) {
-            let outcomes = &self.outcomes[*offset..*offset + length];
-            let parameters = &self.parameters[*offset..*offset + length];
-
-            for (idx, param) in outcomes.iter().zip(parameters.iter()) {
-                prior[*idx] += param;
-            }
-        }
-
-        softmax(&mut prior);
-        prior
+    /// The weights are stored as signed square roots, since small ones need more precision.
+    fn weight(&self, index: usize) -> f32 {
+        let root = f32::from(self.weights[index] as i8);
+        root * root.abs() * self.scale
     }
 
-    fn get_top_n(&self, probs: &[f32], n: usize, threshold: f32) -> Vec<(usize, f32, &str)> {
-        let mut probs: Vec<_> = probs
+    #[allow(dead_code)] // used in compile module
+    pub(crate) fn quantize(weights: &[f32]) -> (ByteBuf, f32) {
+        let largest = weights.iter().fold(0f32, |largest, weight| largest.max(weight.abs()));
+        let scale = largest / (127. * 127.);
+        let bytes: Vec<u8> = weights
             .iter()
-            .enumerate()
-            .filter(|(_, x)| **x >= threshold) // this is slightly different than LT behaviour but deemed okay as long as all tests pass
+            .map(|weight| ((weight.abs() / scale).sqrt().round() * weight.signum()) as i8 as u8)
             .collect();
-        probs.sort_by(|a, b| b.1.partial_cmp(a.1).unwrap());
-
-        probs
-            .into_iter()
-            .map(|(i, p)| (i, *p, self.outcome_labels[i].as_str()))
-            .take(n)
-            .collect::<Vec<_>>()
+        (bytes.into(), scale)
     }
 
-    fn beam_search<
-        S,
-        C: Fn(&[S], &[&str], usize) -> Vec<u64>,
-        H: Fn(&[&str], usize) -> u64,
-        V: Fn(&[S], &[&str], usize, &str) -> bool,
-    >(
-        &self,
-        tokens: &[S],
-        context_fn: C,
-        hash_fn: H,
-        valid_fn: V,
-        size: usize,
-    ) -> Vec<Sequence> {
-        let mut prev: BinaryHeap<Sequence> = BinaryHeap::new();
-        let mut next: BinaryHeap<Sequence> = BinaryHeap::new();
-        prev.push(Sequence::default());
-
-        let mut cache: DefaultHashMap<u64, Vec<f32>> = DefaultHashMap::default();
-
-        for i in 0..tokens.len() {
-            while prev.len() > size {
-                prev.pop();
+    fn add(&self, features: &[u64], sums: &mut [f32]) {
+        for range in features.iter().filter_map(|feature| self.features.find(*feature)) {
+            for index in range {
+                sums[self.features.outcomes[index] as usize] += self.weight(index);
             }
-
-            for seq in prev.iter() {
-                let hash = hash_fn(seq.outcomes(), i);
-                if cache.get(&hash).is_none() {
-                    let context = context_fn(tokens, seq.outcomes(), i);
-                    cache.insert(hash, self.eval(&context));
-                }
-                let scores = cache.get(&hash).unwrap();
-                let top_n = self.get_top_n(&scores, size, 1e-1);
-
-                for (_, p, pred) in top_n {
-                    if valid_fn(tokens, &seq.outcomes(), i, pred) {
-                        let next_outcomes: Vec<_> = [seq.outcomes(), &[pred]].concat();
-                        let next_probs: Vec<_> = [seq.probs(), &[p]].concat();
-
-                        next.push(Sequence::new(next_outcomes, next_probs));
-                    }
-                }
-
-                // if no advanced sequences, advance all valid to match OpenNLP behaviour
-                if next.is_empty() {
-                    for (j, p) in scores.iter().enumerate() {
-                        let pred = self.outcome_labels[j].as_str();
-                        if valid_fn(tokens, &seq.outcomes(), i, pred) {
-                            let mut next_outcomes: Vec<_> = seq.outcomes().to_vec();
-                            next_outcomes.push(pred);
-
-                            let mut next_probs: Vec<_> = seq.probs().to_vec();
-                            next_probs.push(*p);
-
-                            next.push(Sequence::new(next_outcomes, next_probs));
-                        }
-                    }
-                }
-            }
-
-            prev = next.clone();
-            next.clear();
         }
+    }
 
-        let mut out: Vec<_> = prev.drain().collect();
-        out.sort();
-        out
+    /// The logarithms of the probabilities of the outcomes.
+    fn normalize(sums: &mut [f32]) {
+        let largest = sums.iter().cloned().fold(f32::MIN, f32::max);
+        let total: f32 = sums.iter().map(|sum| (sum - largest).exp()).sum();
+        let logarithm = largest + total.ln();
+        sums.iter_mut().for_each(|sum| *sum -= logarithm);
+    }
+
+    /// The most probable sequence of outcomes for `length` items.
+    ///
+    /// - `features`: the features of an item
+    /// - `history_features`: its features which depend on the previous outcome and the one before it
+    /// - `is_valid`: whether an outcome is possible for an item after the previous outcome
+    fn best_sequence(
+        &self,
+        length: usize,
+        beam_size: usize,
+        features: impl Fn(usize) -> Vec<u64>,
+        history_features: impl Fn(usize, Option<&str>, Option<&str>) -> Vec<u64>,
+        is_valid: impl Fn(usize, Option<&str>, u8) -> bool,
+    ) -> Vec<u8> {
+        let label = |outcome: Option<u8>| outcome.map(|outcome| self.outcome_labels[outcome as usize].as_str());
+        let mut beam: Vec<(Vec<u8>, f32)> = vec![(Vec::new(), 0.)];
+        for i in 0..length {
+            let mut base = vec![0.; self.outcome_labels.len()];
+            self.add(&features(i), &mut base);
+
+            let mut known: Vec<((Option<u8>, Option<u8>), Vec<f32>)> = Vec::new();
+            // index of the sequence, next outcome, score
+            let mut candidates: Vec<(usize, u8, f32)> = Vec::new();
+            for (index, (outcomes, score)) in beam.iter().enumerate() {
+                let mut previous = outcomes.iter().rev().copied();
+                let history = (previous.next(), previous.next());
+                if !known.iter().any(|(other, _)| *other == history) {
+                    let mut sums = base.clone();
+                    self.add(&history_features(i, label(history.0), label(history.1)), &mut sums);
+                    Self::normalize(&mut sums);
+                    known.push((history, sums));
+                }
+                let probabilities = &known.iter().find(|(other, _)| *other == history).unwrap().1;
+                let mut sorted = probabilities.clone();
+                sorted.sort_by(|first, second| second.partial_cmp(first).unwrap());
+                let minimum = sorted[beam_size.min(sorted.len()) - 1];
+
+                let valid = |outcome: &usize| is_valid(i, label(history.0), *outcome as u8);
+                let candidate = |outcome: usize| (index, outcome as u8, score + probabilities[outcome]);
+                let outcomes = 0..probabilities.len();
+                candidates.extend(
+                    outcomes.clone().filter(|outcome| probabilities[*outcome] >= minimum).filter(valid).map(candidate),
+                );
+                if candidates.is_empty() {
+                    candidates.extend(outcomes.filter(valid).map(candidate));
+                }
+            }
+            candidates.sort_by(|first, second| second.2.partial_cmp(&first.2).unwrap());
+            candidates.truncate(beam_size);
+            beam = candidates
+                .into_iter()
+                .map(|(index, outcome, score)| {
+                    let mut outcomes = Vec::with_capacity(length);
+                    outcomes.extend(&beam[index].0);
+                    outcomes.push(outcome);
+                    (outcomes, score)
+                })
+                .collect();
+        }
+        beam.into_iter().next().map(|(outcomes, _)| outcomes).unwrap_or_default()
     }
 }
 
+/// Splits a sentence into the words the other models expect.
 #[derive(Serialize, Deserialize, Clone)]
 pub(crate) struct MaxentTokenizer {
     pub(crate) model: Model,
 }
 
 impl MaxentTokenizer {
-    fn add_char_context(key: &str, c: char, context: &mut Vec<u64>) {
-        macro_rules! add {
-            ($x: expr) => {
-                context.push(hash::hash_slice(&[key, $x]));
-            };
-        }
+    fn add_char_features(key: &str, char: char, features: &mut Vec<u64>) {
+        let mut buffer = [0; 4];
+        features.push(hash(&[key, "=", char.encode_utf8(&mut buffer)]));
 
-        context.push(hash::hash_slice(&[&key, "=", &String::from(c)]));
-
-        if c.is_alphabetic() {
-            add!("_alpha");
-            if c.is_uppercase() {
-                add!("_caps");
-            }
-        } else if c.is_digit(10) {
-            add!("_num");
-        } else if c.is_whitespace() {
-            add!("_ws");
-        } else if ['.', '?', '!'].contains(&c) {
-            add!("_eos");
-        } else if ['`', '"', '\''].contains(&c) {
-            add!("_quote");
-        } else if ['[', '{', '('].contains(&c) {
-            add!("_lp");
-        } else if [']', '}', ')'].contains(&c) {
-            add!("_rp");
-        }
-    }
-
-    fn context(chars: &[char], i: usize) -> Vec<u64> {
-        let mut context = Vec::new();
-
-        let prefix: String = chars[..i].iter().collect();
-        let suffix: String = chars[i..].iter().collect();
-
-        context.push(hash::hash_slice(&["p=", &prefix]));
-        context.push(hash::hash_slice(&["s=", &suffix]));
-
-        if i > 0 {
-            Self::add_char_context("p1", chars[i - 1], &mut context);
-            if i > 1 {
-                Self::add_char_context("p2", chars[i - 2], &mut context);
-                context.push(hash::hash_slice(&[
-                    "p21=",
-                    &String::from(chars[i - 2]),
-                    &String::from(chars[i - 1]),
-                ]));
+        let kinds: &[&str] = if char.is_alphabetic() {
+            if char.is_uppercase() {
+                &["_alpha", "_caps"]
             } else {
-                context.push(hash::hash_str("p2=bok"));
+                &["_alpha"]
             }
-            context.push(hash::hash_slice(&[
-                "p1f1=",
-                &String::from(chars[i - 1]),
-                &String::from(chars[i]),
-            ]));
         } else {
-            context.push(hash::hash_str("b1=bok"));
-        }
-
-        Self::add_char_context("f1", chars[i], &mut context);
-        if i + 1 < chars.len() {
-            Self::add_char_context("f2", chars[i + 1], &mut context);
-            context.push(hash::hash_slice(&[
-                "f12=",
-                &String::from(chars[i]),
-                &String::from(chars[i + 1]),
-            ]));
-        } else {
-            context.push(hash::hash_str("f2=bok"));
-        }
-
-        if chars[0] == '&' && chars[chars.len() - 1] == ';' {
-            context.push(hash::hash_str("cc")); // character code
-        }
-
-        // TODO: add abbreviations
-        if i == chars.len() - 1 && [].contains(&chars) {
-            context.push(hash::hash_str("pabb"));
-        }
-
-        context
+            match char {
+                '0'..='9' => &["_num"],
+                '.' | '?' | '!' => &["_eos"],
+                '`' | '"' | '\'' => &["_quote"],
+                '[' | '{' | '(' => &["_lp"],
+                ']' | '}' | ')' => &["_rp"],
+                _ if char.is_whitespace() => &["_ws"],
+                _ => &[],
+            }
+        };
+        features.extend(kinds.iter().map(|kind| hash(&[key, kind])));
     }
 
-    fn tokenize<'a>(&self, text: &'a str) -> Vec<&'a str> {
+    /// The features which tell whether to split `word` at the byte `position`.
+    fn features(word: &str, position: usize) -> Vec<u64> {
+        let (prefix, suffix) = word.split_at(position);
+        let mut before = prefix.char_indices().rev();
+        let mut after = suffix.char_indices();
+        let mut features = vec![hash(&["p=", prefix]), hash(&["s=", suffix])];
+
+        let (previous_start, previous) = before.next().unwrap();
+        Self::add_char_features("p1", previous, &mut features);
+        if let Some((start, char)) = before.next() {
+            Self::add_char_features("p2", char, &mut features);
+            features.push(hash(&["p21=", &prefix[start..]]));
+        } else {
+            features.push(hash(&["p2=bok"]));
+        }
+        let (_, next) = after.next().unwrap();
+        features.push(hash(&["p1f1=", &word[previous_start..position + next.len_utf8()]]));
+
+        Self::add_char_features("f1", next, &mut features);
+        if let Some((start, char)) = after.next() {
+            Self::add_char_features("f2", char, &mut features);
+            features.push(hash(&["f12=", &suffix[..start + char.len_utf8()]]));
+        } else {
+            features.push(hash(&["f2=bok"]));
+        }
+
+        if word.starts_with('&') && word.ends_with(';') {
+            features.push(hash(&["cc"])); // character code
+        }
+        features
+    }
+
+    fn tokenize<'t>(&self, text: &'t str) -> Vec<&'t str> {
         let mut tokens = Vec::new();
-        let char_indices: Vec<_> = text.char_indices().collect();
-
-        for pre_token in text.split_whitespace() {
-            let byte_offset = pre_token.as_ptr() as usize - text.as_ptr() as usize;
-            let char_start = char_indices
-                .iter()
-                .position(|(i, _)| *i == byte_offset)
-                .unwrap();
-            let byte_start = char_indices[char_start].0;
-
-            let token_char_indices =
-                &char_indices[char_start..char_start + pre_token.chars().count()];
-            let token_chars: Vec<_> = token_char_indices.iter().map(|(_, c)| c).cloned().collect();
-
-            if (token_char_indices.len() < 2)
-                || pre_token.chars().all(|x| x.is_ascii_alphanumeric())
-            {
-                tokens.push(pre_token);
-            } else {
-                let mut start = byte_start;
-
-                for i in 1..token_char_indices.len() {
-                    let context = Self::context(&token_chars, i);
-                    let (_, _, best) = self.model.get_top_n(&self.model.eval(&context), 1, 0.5)[0];
-
-                    if best == "T" {
-                        tokens.push(&text[start..token_char_indices[i].0]);
-                        start = token_char_indices[i].0;
-                    }
-                }
-
-                tokens.push(&text[start..byte_start + pre_token.len()]);
+        for word in text.split_whitespace() {
+            if word.chars().all(|char| char.is_ascii_alphanumeric()) {
+                tokens.push(word);
+                continue;
             }
+            let mut start = 0;
+            for (position, _) in word.char_indices().skip(1) {
+                let mut sums = vec![0.; self.model.outcome_labels.len()];
+                self.model.add(&Self::features(word, position), &mut sums);
+                let is_split = |(index, sum): (usize, &f32)| {
+                    self.model.outcome_labels[index] == "T" && sums.iter().all(|other| other <= sum)
+                };
+                if sums.iter().enumerate().any(is_split) {
+                    tokens.push(&word[start..position]);
+                    start = position;
+                }
+            }
+            tokens.push(&word[start..]);
         }
-
         tokens
     }
 }
@@ -428,126 +299,65 @@ impl MaxentTokenizer {
 #[derive(Serialize, Deserialize, Clone)]
 pub(crate) struct MaxentPosTagger {
     pub(crate) model: Model,
-    pub(crate) tagdict: DefaultHashMap<String, Vec<String>>,
+    /// the possible tags of known words
+    pub(crate) dictionary: Table,
 }
 
 impl MaxentPosTagger {
-    fn get_suffixes_prefixes(string: &str) -> Vec<u64> {
-        let chars: Vec<_> = string.chars().collect();
-        let mut output = Vec::new();
+    fn features(tokens: &[&str], i: usize) -> Vec<u64> {
+        let token = tokens[i];
+        let mut features = vec![hash(&["default"]), hash(&["w=", token])];
 
-        for i in 0..4 {
-            output.push(hash::hash_slice(&[
-                "suf=",
-                &chars[std::cmp::max((chars.len() as isize) - 1 - i, 0) as usize..]
-                    .iter()
-                    .collect::<String>(),
-            ]));
+        let starts: Vec<usize> = token.char_indices().map(|(start, _)| start).collect();
+        for length in 1..=4 {
+            let suffix_start = starts[starts.len().saturating_sub(length)];
+            features.push(hash(&["suf=", &token[suffix_start..]]));
+            let prefix_end = starts.get(length).copied().unwrap_or_else(|| token.len());
+            features.push(hash(&["pre=", &token[..prefix_end]]));
         }
 
-        for i in 0..4 {
-            output.push(hash::hash_slice(&[
-                "pre=",
-                &chars[..std::cmp::min(i + 1, chars.len())]
-                    .iter()
-                    .collect::<String>(),
-            ]));
+        if token.contains('-') {
+            features.push(hash(&["h"]));
+        }
+        if token.chars().any(|char| char.is_ascii_uppercase()) {
+            features.push(hash(&["c"]));
+        }
+        if token.chars().any(|char| char.is_ascii_digit()) {
+            features.push(hash(&["d"]));
         }
 
-        output
-    }
-
-    fn hash(tags: &[&str], i: usize) -> u64 {
-        let mut s = DefaultHasher::default();
         if i >= 1 {
-            tags[i - 1].hash(&mut s);
+            features.push(hash(&["p=", tokens[i - 1]]));
+            features.push(hash(&["pp=", if i >= 2 { tokens[i - 2] } else { "*SB*" }]));
+        } else {
+            features.push(hash(&["p=*SB*"]));
         }
-        if i >= 2 {
-            tags[i - 2].hash(&mut s);
+        if i + 1 < tokens.len() {
+            features.push(hash(&["n=", tokens[i + 1]]));
+            features.push(hash(&["nn=", tokens.get(i + 2).copied().unwrap_or("*SE*")]));
+        } else {
+            features.push(hash(&["n=*SE*"]));
         }
-        i.hash(&mut s);
-        s.finish()
+        features
     }
 
-    fn context(tokens: &[&str], tags: &[&str], i: usize) -> Vec<u64> {
-        let mut context = Vec::new();
-
-        let lex = tokens[i];
-        let next = if i + 1 < tokens.len() {
-            tokens[i + 1]
-        } else {
-            "*SE*"
-        };
-        let nextnext = if i + 2 < tokens.len() {
-            tokens[i + 2]
-        } else {
-            "*SE*"
-        };
-        let (prev, tagprev) = if i >= 1 {
-            (tokens[i - 1], Some(tags[i - 1]))
-        } else {
-            ("*SB*", None)
-        };
-        let (prevprev, tagprevprev) = if i >= 2 {
-            (tokens[i - 2], Some(tags[i - 2]))
-        } else {
-            ("*SB*", None)
-        };
-
-        context.push(hash::hash_str("default"));
-        context.push(hash::hash_slice(&["w=", lex]));
-
-        context.extend(Self::get_suffixes_prefixes(&lex));
-
-        if lex.contains('-') {
-            context.push(hash::hash_str("h"));
-        }
-        if lex.chars().any(|c| c.is_ascii_uppercase()) {
-            context.push(hash::hash_str("c"));
-        }
-        if lex.chars().any(|c| c.is_ascii_digit()) {
-            context.push(hash::hash_str("d"));
-        }
-
-        context.push(hash::hash_slice(&["p=", prev]));
-        if prev != "*SB*" {
-            context.push(hash::hash_slice(&["pp=", prevprev]));
-        }
-
-        context.push(hash::hash_slice(&["n=", next]));
-        if next != "*SE*" {
-            context.push(hash::hash_slice(&["nn=", nextnext]));
-        }
-
-        if let Some(tagprev) = tagprev {
-            context.push(hash::hash_slice(&["t=", tagprev]));
-
-            if let Some(tagprevprev) = tagprevprev {
-                context.push(hash::hash_slice(&["t2=", tagprevprev, ",", tagprev]));
-            }
-        }
-
-        context
-    }
-
-    fn valid(&self, tokens: &[&str], _outcomes: &[&str], i: usize, outcome: &str) -> bool {
-        if let Some(allowed) = self.tagdict.get(tokens[i]) {
-            allowed.contains(&outcome.to_string())
-        } else {
-            true
-        }
-    }
-
-    fn tag(&self, tokens: &[&str]) -> Sequence {
-        self.model
-            .beam_search(
-                tokens,
-                Self::context,
-                Self::hash,
-                |a, b, c, d| self.valid(a, b, c, d),
-                3,
-            )
-            .remove(0)
+    /// The indices of the tags in the labels of the model.
+    fn tag(&self, tokens: &[&str]) -> Vec<u8> {
+        let allowed: Vec<Option<&[u8]>> = tokens
+            .iter()
+            .map(|token| Some(&self.dictionary.outcomes[self.dictionary.find(hash(&[token]))?]))
+            .collect();
+        self.model.best_sequence(
+            tokens.len(),
+            3,
+            |i| Self::features(tokens, i),
+            |_, previous, before| match (previous, before) {
+                (Some(previous), Some(before)) => vec![hash(&["t=", previous]), hash(&["t2=", before, ",", previous])],
+                (Some(previous), None) => vec![hash(&["t=", previous])],
+                _ => Vec::new(),
+            },
+            |i, _, tag| allowed[i].map_or(true, |tags| tags.contains(&tag)),
+        )
     }
 }
 
@@ -557,141 +367,103 @@ pub(crate) struct MaxentChunker {
 }
 
 impl MaxentChunker {
-    #[allow(clippy::manual_strip)]
-    fn valid(&self, _input: &[(&str, &str)], outcomes: &[&str], _i: usize, outcome: &str) -> bool {
-        if outcome.starts_with("I-") {
-            if let Some(prev_outcome) = outcomes.iter().next_back() {
-                // can byte index here because "I, B, E, -" are all 1 byte
-                *prev_outcome == "O" || prev_outcome[2..] == outcome[2..]
-            } else {
-                false
-            }
-        } else {
-            true
-        }
+    /// The words (w) and tags (t) around a word: `[w_2, w_1, w0, w1, w2]` and `[t_2, t_1, t0, t1, t2]`, with their names.
+    fn surroundings(input: &[(&str, &str)], i: usize) -> ([String; 5], [String; 5]) {
+        let text = |offset: usize, name: &str, get: fn(&(&str, &str)) -> String| match (i + offset).checked_sub(2) {
+            None => format!("{}=bos", name),
+            Some(position) => format!("{}={}", name, input.get(position).map_or_else(|| "eos".to_string(), get)),
+        };
+        let word = |offset, name| text(offset, name, |(word, _)| word.to_string());
+        let tag = |offset, name| text(offset, name, |(_, tag)| tag.to_string());
+        (
+            [word(0, "w_2"), word(1, "w_1"), word(2, "w0"), word(3, "w1"), word(4, "w2")],
+            [tag(0, "t_2"), tag(1, "t_1"), tag(2, "t0"), tag(3, "t1"), tag(4, "t2")],
+        )
     }
 
-    fn hash(preds: &[&str], i: usize) -> u64 {
-        let mut s = DefaultHasher::default();
-        if i >= 1 {
-            preds[i - 1].hash(&mut s);
-        }
-        if i >= 2 {
-            preds[i - 2].hash(&mut s);
-        }
-        i.hash(&mut s);
-        s.finish()
+    fn features(input: &[(&str, &str)], i: usize) -> Vec<u64> {
+        let (words, tags) = Self::surroundings(input, i);
+        let [w_2, w_1, w0, w1, w2] = &words;
+        let [t_2, t_1, t0, t1, t2] = &tags;
+        vec![
+            hash(&[w_2]),
+            hash(&[w_1]),
+            hash(&[w0]),
+            hash(&[w1]),
+            hash(&[w2]),
+            hash(&[w_1, w0]),
+            hash(&[w0, w1]),
+            hash(&[t_2]),
+            hash(&[t_1]),
+            hash(&[t0]),
+            hash(&[t1]),
+            hash(&[t2]),
+            hash(&[t_2, t_1]),
+            hash(&[t_1, t0]),
+            hash(&[t0, t1]),
+            hash(&[t1, t2]),
+            hash(&[t_2, t_1, t0]),
+            hash(&[t_1, t0, t1]),
+            hash(&[t0, t1, t2]),
+        ]
     }
 
-    fn context(input: &[(&str, &str)], preds: &[&str], i: usize) -> Vec<u64> {
-        let (tokens, tags): (Vec<&str>, Vec<&str>) = input.iter().cloned().unzip();
-
-        let (w_2, t_2, p_2) = if i < 2 {
-            ("w_2=bos".into(), "t_2=bos".into(), "p_2=bos".into())
-        } else {
-            (
-                format!("w_2={}", tokens[i - 2]),
-                format!("t_2={}", tags[i - 2]),
-                format!("p_2{}", preds[i - 2]),
-            )
-        };
-
-        let (w_1, t_1, p_1) = if i < 1 {
-            ("w_1=bos".into(), "t_1=bos".into(), "p_1=bos".into())
-        } else {
-            (
-                format!("w_1={}", tokens[i - 1]),
-                format!("t_1={}", tags[i - 1]),
-                format!("p_1={}", preds[i - 1]),
-            )
-        };
-
-        let w0 = format!("w0={}", tokens[i]);
-        let t0 = format!("t0={}", tags[i]);
-
-        let (w1, t1) = if i + 1 >= tokens.len() {
-            ("w1=eos".into(), "t1=eos".into())
-        } else {
-            (
-                format!("w1={}", tokens[i + 1]),
-                format!("t1={}", tags[i + 1]),
-            )
-        };
-
-        let (w2, t2) = if i + 2 >= tokens.len() {
-            ("w2=eos".into(), "t2=eos".into())
-        } else {
-            (
-                format!("w2={}", tokens[i + 2]),
-                format!("t2={}", tags[i + 2]),
-            )
-        };
-
-        return vec![
-            // add word features
-            hash::hash_str(&w_2),
-            hash::hash_str(&w_1),
-            hash::hash_str(&w0),
-            hash::hash_str(&w1),
-            hash::hash_str(&w2),
-            hash::hash_slice(&[&w_1, &w0]),
-            hash::hash_slice(&[&w0, &w1]),
-            // add tag features
-            hash::hash_str(&t_2),
-            hash::hash_str(&t_1),
-            hash::hash_str(&t0),
-            hash::hash_str(&t1),
-            hash::hash_str(&t2),
-            hash::hash_slice(&[&t_2, &t_1]),
-            hash::hash_slice(&[&t_1, &t0]),
-            hash::hash_slice(&[&t0, &t1]),
-            hash::hash_slice(&[&t1, &t2]),
-            hash::hash_slice(&[&t_2, &t_1, &t0]),
-            hash::hash_slice(&[&t_1, &t0, &t1]),
-            hash::hash_slice(&[&t0, &t1, &t2]),
-            // add pred tags
-            hash::hash_str(&p_2),
-            hash::hash_str(&p_1),
-            hash::hash_slice(&[&p_2, &p_1]),
-            // add pred and tag
-            hash::hash_slice(&[&p_1, &t_2]),
-            hash::hash_slice(&[&p_1, &t_1]),
-            hash::hash_slice(&[&p_1, &t0]),
-            hash::hash_slice(&[&p_1, &t1]),
-            hash::hash_slice(&[&p_1, &t2]),
-            hash::hash_slice(&[&p_1, &t_2, &t_1]),
-            hash::hash_slice(&[&p_1, &t_1, &t0]),
-            hash::hash_slice(&[&p_1, &t0, &t1]),
-            hash::hash_slice(&[&p_1, &t1, &t2]),
-            hash::hash_slice(&[&p_1, &t_2, &t_1, &t0]),
-            hash::hash_slice(&[&p_1, &t_1, &t0, &t1]),
-            hash::hash_slice(&[&p_1, &t0, &t1, &t2]),
-            // add pred and word
-            hash::hash_slice(&[&p_1, &w_2]),
-            hash::hash_slice(&[&p_1, &w_1]),
-            hash::hash_slice(&[&p_1, &w0]),
-            hash::hash_slice(&[&p_1, &w1]),
-            hash::hash_slice(&[&p_1, &w2]),
-            hash::hash_slice(&[&p_1, &w_1, &w0]),
-            hash::hash_slice(&[&p_1, &w0, &w1]),
-        ];
+    fn history_features(
+        input: &[(&str, &str)],
+        i: usize,
+        previous: Option<&str>,
+        before_previous: Option<&str>,
+    ) -> Vec<u64> {
+        let (words, tags) = Self::surroundings(input, i);
+        let [w_2, w_1, w0, w1, w2] = &words;
+        let [t_2, t_1, t0, t1, t2] = &tags;
+        // OpenNLP has no "=" here
+        let p_2 = &before_previous.map_or("p_2=bos".to_string(), |chunk| format!("p_2{}", chunk));
+        let p_1 = &format!("p_1={}", previous.unwrap_or("bos"));
+        vec![
+            hash(&[p_2]),
+            hash(&[p_1]),
+            hash(&[p_2, p_1]),
+            hash(&[p_1, t_2]),
+            hash(&[p_1, t_1]),
+            hash(&[p_1, t0]),
+            hash(&[p_1, t1]),
+            hash(&[p_1, t2]),
+            hash(&[p_1, t_2, t_1]),
+            hash(&[p_1, t_1, t0]),
+            hash(&[p_1, t0, t1]),
+            hash(&[p_1, t1, t2]),
+            hash(&[p_1, t_2, t_1, t0]),
+            hash(&[p_1, t_1, t0, t1]),
+            hash(&[p_1, t0, t1, t2]),
+            hash(&[p_1, w_2]),
+            hash(&[p_1, w_1]),
+            hash(&[p_1, w0]),
+            hash(&[p_1, w1]),
+            hash(&[p_1, w2]),
+            hash(&[p_1, w_1, w0]),
+            hash(&[p_1, w0, w1]),
+        ]
     }
 
-    fn chunk(&self, input: &[(&str, &str)]) -> Sequence {
-        self.model
-            .beam_search(
-                input,
-                Self::context,
-                Self::hash,
-                |a, b, c, d| self.valid(a, b, c, d),
-                7,
-            )
-            .remove(0)
+    fn chunk(&self, input: &[(&str, &str)]) -> Vec<&str> {
+        let labels = &self.model.outcome_labels;
+        let chunks = self.model.best_sequence(
+            input.len(),
+            10,
+            |i| Self::features(input, i),
+            |i, previous, before_previous| Self::history_features(input, i, previous, before_previous),
+            |_, previous, chunk| match labels[chunk as usize].strip_prefix("I-") {
+                Some(phrase) => previous.map_or(false, |previous| previous.get(2..) == Some(phrase)),
+                None => true,
+            },
+        );
+        chunks.into_iter().map(|chunk| labels[chunk as usize].as_str()).collect()
     }
 }
 
-/// Predicts noun chunks and verb chunks through a [Maximum Entropy Model](https://www.aclweb.org/anthology/W00-0729.pdf).
-/// Grammatical number (i. e. singular and plural) is also assigned through the part-of-speech tags of the tokens.
+/// Finds noun phrases, verb phrases etc. through maximum entropy models. Noun phrases also get their grammatical number
+/// (singular or plural) from the part-of-speech tags of the words.
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Chunker {
     pub(crate) token_model: MaxentTokenizer,
@@ -702,104 +474,80 @@ pub struct Chunker {
 impl Chunker {
     /// Populates the `.chunks` field of the passed tokens by predicting with the maximum entropy model.
     pub fn apply(&self, sentence: &mut IncompleteSentence) {
-        let text = sentence.text().replace('’', "\'");
+        let text = sentence.text().to_string();
+        // the models only know the straight apostrophe, the replacement keeps the number of characters
+        let clean_text = text.replace('’', "'");
+        let words = self.token_model.tokenize(&clean_text);
+        let tag_labels = &self.pos_model.model.outcome_labels;
+        let tags = self.pos_model.tag(&words);
+        let input: Vec<(&str, &str)> =
+            words.iter().zip(&tags).map(|(word, tag)| (*word, tag_labels[*tag as usize].as_str())).collect();
+        let chunks = self.chunk_model.chunk(&input);
 
-        let mut bi_to_ci: DefaultHashMap<usize, usize> = text
-            .char_indices()
-            .enumerate()
-            .map(|(ci, (bi, _))| (bi, ci))
-            .collect();
-        bi_to_ci.insert(text.len(), text.chars().count());
-
-        // the chunker expects tokens tokenized with a maximum entropy tokenizer
-        let internal_tokens = self.token_model.tokenize(&text);
-        // the chunker gets part-of-speech tags as input so we also have to run a maximum entropy POSTagger before the chunker
-        let tags = self.pos_model.tag(&internal_tokens);
-        let chunks = self.chunk_model.chunk(
-            &internal_tokens
-                .iter()
-                .cloned()
-                .zip(tags.outcomes().iter().cloned())
-                .collect::<Vec<_>>(),
-        );
-
-        // compute the char span of each chunk to be able to match it with the input tokens
-        let internal_chunks: Vec<_> = chunks
-            .outcomes()
+        // only tokens with exactly the same position as a word of the models get chunks
+        let mut token_indices: HashMap<(usize, usize), usize> = HashMap::new();
+        for (index, token) in sentence.iter().enumerate() {
+            let span = token.span().char();
+            token_indices.insert((span.start, span.end), index);
+        }
+        let (mut byte, mut char) = (0, 0);
+        let token_of_word: Vec<Option<usize>> = words
             .iter()
-            .zip(internal_tokens)
-            .map(|(chunk, token)| {
-                let byte_start = token.as_ptr() as usize - text.as_ptr() as usize;
-                let char_start = *bi_to_ci
-                    .get(&byte_start)
-                    .expect("byte index is at char boundary");
-                let char_end = *bi_to_ci
-                    .get(&(byte_start + token.len()))
-                    .expect("byte index is at char boundary");
-
-                (*chunk, char_start..char_end)
+            .map(|word| {
+                let start = word.as_ptr() as usize - clean_text.as_ptr() as usize;
+                char += clean_text[byte..start].chars().count();
+                byte = start;
+                token_indices.get(&(char, char + word.chars().count())).copied()
             })
             .collect();
-        let mut chunks = Vec::new();
-        let mut number = "singular";
+        let is_plural: Vec<bool> = token_of_word
+            .iter()
+            .map(|index| {
+                index.and_then(|index| sentence.iter().nth(index)).map_or(false, |token| {
+                    token.word().tags().iter().any(|tag| tag.pos().as_str() == "NNS")
+                })
+            })
+            .collect();
 
-        for i in 0..internal_chunks.len() {
-            let chunk = internal_chunks[i].0;
-
-            if chunk == "B-NP" {
-                number = "singular";
-
-                for (next_chunk, char_span) in internal_chunks[i..].iter().cloned() {
-                    if next_chunk != "I-NP" && next_chunk != "B-NP" {
-                        break;
-                    }
-
-                    let contains_nns = sentence
-                        .iter()
-                        .find(|token| *token.span().char() == char_span)
-                        .map(|token| {
-                            token
-                                .word()
-                                .tags()
-                                .iter()
-                                .any(|tag| tag.pos().as_str() == "NNS")
-                        })
-                        .unwrap_or(false);
-
-                    if contains_nns {
-                        number = "plural";
-                    }
-                }
-            }
-
-            let is_noun_end = i + 1 >= internal_chunks.len() || internal_chunks[i + 1].0 != "I-NP";
-            let mut to_push = Vec::new();
-
-            if chunk == "B-NP" {
-                to_push.push(format!("B-NP-{}", number));
-                if is_noun_end {
-                    to_push.push(format!("E-NP-{}", number));
-                }
-            } else if chunk == "I-NP" {
-                if is_noun_end {
-                    to_push.push(format!("E-NP-{}", number));
-                } else {
-                    to_push.push(format!("I-NP-{}", number));
-                }
-            } else {
-                to_push.push(chunk.into())
-            }
-
-            chunks.push(to_push);
-        }
-
-        // chunks with exactly the same char span as the input tokens get assigned to the token to match LT
-        for token in sentence.iter_mut() {
-            for (chunk, (_, char_span)) in chunks.iter().zip(internal_chunks.iter()) {
-                if char_span == token.span().char() {
-                    *token.chunks_mut() = (*chunk).clone();
-                }
+        let assigned = with_number(&chunks, &is_plural);
+        let mut tokens: Vec<_> = sentence.iter_mut().collect();
+        for (chunks, index) in assigned.into_iter().zip(token_of_word) {
+            if let Some(index) = index {
+                *tokens[index].chunks_mut() = chunks;
             }
         }
     }
+}
+
+/// Port of `EnglishChunkFilter`: adds the number to noun phrases and marks their ends.
+fn with_number(chunks: &[&str], is_plural: &[bool]) -> Vec<Vec<String>> {
+    let is_end = |i: usize| chunks.get(i + 1) != Some(&"I-NP");
+    // also looks at directly following noun phrases
+    let has_plural = |start: usize| {
+        (start..chunks.len()).take_while(|i| chunks[*i] == "B-NP" || chunks[*i] == "I-NP").any(|i| is_plural[i])
+    };
+    let mut number = None;
+    (0..chunks.len())
+        .map(|i| {
+            let mut result = Vec::new();
+            if chunks[i] == "B-NP" {
+                let end = (i..chunks.len()).find(|end| is_end(*end)).unwrap_or(i);
+                let current = if has_plural(i) && has_plural(end) { "plural" } else { "singular" };
+                result.push(format!("B-NP-{}", current));
+                number = Some(current);
+            }
+            if let Some(current) = number {
+                if is_end(i) {
+                    result.push(format!("E-NP-{}", current));
+                    number = None;
+                } else if chunks[i] == "I-NP" {
+                    result.push(format!("I-NP-{}", current));
+                }
+            }
+            if result.is_empty() {
+                result.push(chunks[i].to_string());
+            }
+            result
+        })
+        .collect()
 }

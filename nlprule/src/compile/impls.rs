@@ -641,33 +641,30 @@ pub(in crate::compile) struct ContextData {
     outcomes: Vec<usize>,
 }
 
-impl From<ModelData> for chunk::Model {
-    fn from(data: ModelData) -> Self {
-        let mut outcomes: Vec<usize> = Vec::new();
-        let mut parameters: Vec<f32> = Vec::new();
+fn environment(name: &str, default: f32) -> f32 {
+    std::env::var(name).map_or(default, |value| value.parse().unwrap())
+}
 
-        let pmap = data
-            .pmap
-            .into_iter()
-            .map(|(key, value)| {
-                assert_eq!(value.outcomes.len(), value.parameters.len());
-
-                let offset = outcomes.len();
-                let length = value.outcomes.len();
-
-                outcomes.extend(value.outcomes);
-                parameters.extend(value.parameters);
-
-                (chunk::hash::hash_str(&key), (offset, length))
-            })
-            .collect::<DefaultHashMap<_, _>>();
-
-        chunk::Model {
-            outcome_labels: data.outcome_labels,
-            outcomes,
-            parameters,
-            pmap,
+impl ModelData {
+    /// Converts a model of OpenNLP. Weights below `minimum` are left out if their feature has no larger ones.
+    fn into_model(self, minimum: f32) -> chunk::Model {
+        let mut features: Vec<_> = self.pmap.into_iter().collect();
+        features.sort_by(|first, second| first.0.cmp(&second.0));
+        let mut entries = Vec::new();
+        let mut weights = Vec::new();
+        for (feature, data) in features {
+            assert_eq!(data.outcomes.len(), data.parameters.len());
+            let kept: Vec<_> = data.outcomes.iter().zip(&data.parameters).filter(|(_, weight)| weight.abs() >= minimum).collect();
+            if !kept.is_empty() {
+                entries.push((chunk::hash(&[&feature]), kept.iter().map(|(outcome, _)| **outcome as u8).collect()));
+                weights.push(kept.iter().map(|(_, weight)| **weight).collect::<Vec<f32>>());
+            }
         }
+        let (table, order) = chunk::Table::new(&entries);
+        let sorted: Vec<f32> = order.into_iter().flat_map(|index| weights[index].clone()).collect();
+        eprintln!("{} features, {} weights", entries.len(), sorted.len());
+        let (weights, scale) = chunk::Model::quantize(&sorted);
+        chunk::Model { outcome_labels: self.outcome_labels, features: table, weights, scale }
     }
 }
 
@@ -683,18 +680,20 @@ impl chunk::Chunker {
             chunk_model: ModelData,
         }
 
-        let chunk_data: ChunkData = serde_json::from_reader(reader)?;
+        let data: ChunkData = serde_json::from_reader(reader)?;
+        let pos_model = data.pos_model.into_model(environment("POS", 0.));
+        let tag_index = |tag: &String| pos_model.outcome_labels.iter().position(|label| label == tag);
+        let mut words: Vec<(u64, Vec<u8>)> = data
+            .pos_tagdict
+            .iter()
+            .map(|(word, tags)| (chunk::hash(&[word]), tags.iter().filter_map(tag_index).map(|tag| tag as u8).collect()))
+            .collect();
+        words.sort();
+        let (dictionary, _) = chunk::Table::new(&words);
         Ok(chunk::Chunker {
-            token_model: chunk::MaxentTokenizer {
-                model: chunk_data.token_model.into(),
-            },
-            pos_model: chunk::MaxentPosTagger {
-                model: chunk_data.pos_model.into(),
-                tagdict: chunk_data.pos_tagdict,
-            },
-            chunk_model: chunk::MaxentChunker {
-                model: chunk_data.chunk_model.into(),
-            },
+            token_model: chunk::MaxentTokenizer { model: data.token_model.into_model(environment("TOKEN", 0.)) },
+            pos_model: chunk::MaxentPosTagger { model: pos_model, dictionary },
+            chunk_model: chunk::MaxentChunker { model: data.chunk_model.into_model(environment("CHUNK", 0.)) },
         })
     }
 }
