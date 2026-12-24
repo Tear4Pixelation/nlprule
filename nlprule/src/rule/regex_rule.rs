@@ -16,6 +16,8 @@ pub struct RegexRuleDef {
     /// The pattern, already converted from the Java dialect (and `(?i)`
     /// prefixed unless the rule is `case_sensitive="yes"`).
     pub regex: Regex,
+    /// No match is reported where one of them matches, too (`RegexAntiPatternFilter`).
+    pub(crate) antipatterns: Vec<Regex>,
     /// Replacement alternatives: the parts of each `<suggestion>`.
     pub suggestions: Vec<Vec<RegexSugPart>>,
     pub message: String,
@@ -54,6 +56,10 @@ impl RegexRuleDef {
     /// `offset` is the position of the sentence in the checked text.
     pub(crate) fn apply(&self, text: &str, offset: Position) -> Vec<Suggestion> {
         let mut out = Vec::new();
+        let is_excluded = |position: usize| {
+            let mut matches = self.antipatterns.iter().flat_map(|antipattern| antipattern.captures_iter(text));
+            matches.any(|found| found.get(0).map_or(false, |found| (found.start()..=found.end()).contains(&position)))
+        };
         for caps in self.regex.captures_iter(text) {
             let whole = match caps.get(0) {
                 Some(m) => m,
@@ -111,6 +117,9 @@ impl RegexRuleDef {
                 Some(marked) => marked,
                 None => continue,
             };
+            if is_excluded(marked.start()) || is_excluded(marked.end()) {
+                continue;
+            }
             let char_start = text[..marked.start()].chars().count();
             let span = Span::from_positions(
                 Position {

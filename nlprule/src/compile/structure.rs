@@ -1704,56 +1704,68 @@ pub fn extract_regex_rule_defs(raw_xml: &str) -> Vec<crate::rule::regex_rule::Re
             return None;
         }
 
+        let filter = rule.children().find(|child| child.has_tag_name("filter"));
+        let antipatterns = match filter {
+            None => Vec::new(),
+            Some(filter) => {
+                let args = filter.attribute("args").unwrap_or_default();
+                let patterns = args.strip_prefix("antipatterns:");
+                let is_antipattern_filter =
+                    filter.attribute("class").map_or(false, |class| class.ends_with(".RegexAntiPatternFilter"));
+                match patterns {
+                    // like LanguageTool, whatever the groups are
+                    Some(patterns) if is_antipattern_filter => patterns.split('|').map(str::to_string).collect(),
+                    _ => {
+                        log::warn!("regex rule {}: filter is not implemented, skipped", source);
+                        return None;
+                    }
+                }
+            }
+        };
+        let antipatterns = antipatterns
+            .iter()
+            .map(|pattern| super::utils::from_java_regex(pattern, true, false).ok().map(Regex::new))
+            .collect::<Option<Vec<_>>>()?;
+        if antipatterns.iter().any(|antipattern| antipattern.try_compile().is_err()) {
+            return None;
+        }
+
+        let parse_suggestion = |node: roxmltree::Node| {
+            let mut parts = Vec::new();
+            for child in node.children() {
+                if child.is_text() {
+                    parts.extend(lit_with_backrefs(child.text().unwrap_or_default()));
+                } else if child.has_tag_name("match") {
+                    let group = child.attribute("no").and_then(|number| number.parse().ok()).unwrap_or(1);
+                    match (child.attribute("regexp_match"), child.attribute("regexp_replace")) {
+                        (Some(pattern), Some(replacement)) => {
+                            let regex = Regex::new(pattern.to_string());
+                            if regex.try_compile().is_err() {
+                                log::warn!("regex rule {}: match regexp_match cannot compile", source);
+                                continue;
+                            }
+                            parts.push(RegexSugPart::GroupMatch { group, regex, replace: replace_parts(replacement) });
+                        }
+                        _ => parts.push(RegexSugPart::Group(group)),
+                    }
+                }
+            }
+            parts
+        };
+
         let mut suggestions = Vec::new();
         let mut message = String::new();
-        if let Some(m) = rule
-            .children()
-            .find(|c| c.is_element() && c.tag_name().name() == "message")
-        {
-            for node in m.children() {
-                if node.is_text() {
-                    let t = node.text().unwrap_or_default();
-                    // raw file: only meaningful text (skip pure indentation)
-                    if !t.trim().is_empty() {
-                        message.push_str(t.trim());
-                    }
-                } else if node.is_element() && node.tag_name().name() == "suggestion" {
-                    let mut parts = Vec::new();
-                    for child in node.children() {
-                        if child.is_text() {
-                            parts.extend(lit_with_backrefs(child.text().unwrap_or_default()));
-                        } else if child.is_element() && child.tag_name().name() == "match" {
-                            let no: usize = child
-                                .attribute("no")
-                                .and_then(|x| x.parse().ok())
-                                .unwrap_or(1);
-                            match (
-                                child.attribute("regexp_match"),
-                                child.attribute("regexp_replace"),
-                            ) {
-                                (Some(rm), Some(rr)) => {
-                                    let inner = Regex::new(rm.to_string());
-                                    if inner.try_compile().is_err() {
-                                        log::warn!(
-                                            "regex rule {}: match regexp_match cannot compile",
-                                            source
-                                        );
-                                        continue;
-                                    }
-                                    parts.push(RegexSugPart::GroupMatch {
-                                        group: no,
-                                        regex: inner,
-                                        replace: replace_parts(rr),
-                                    });
-                                }
-                                _ => parts.push(RegexSugPart::Group(no)),
-                            }
-                        }
-                    }
-                    suggestions.push(parts);
+        if let Some(node) = rule.children().find(|child| child.has_tag_name("message")) {
+            for child in node.children() {
+                if child.is_text() {
+                    message.push_str(child.text().unwrap_or_default().trim());
+                } else if child.has_tag_name("suggestion") {
+                    suggestions.push(parse_suggestion(child));
                 }
             }
         }
+        // those outside of the message
+        suggestions.extend(rule.children().filter(|child| child.has_tag_name("suggestion")).map(parse_suggestion));
         if suggestions.is_empty() {
             // no suggestion: LT still flags with no replacement
             suggestions.push(Vec::new());
@@ -1762,6 +1774,7 @@ pub fn extract_regex_rule_defs(raw_xml: &str) -> Vec<crate::rule::regex_rule::Re
         Some(RegexRuleDef {
             source,
             regex,
+            antipatterns,
             suggestions,
             message,
             enabled,
