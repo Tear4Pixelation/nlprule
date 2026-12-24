@@ -12,10 +12,11 @@ import re
 import subprocess
 import sys
 import tempfile
-import zipfile
 from collections import defaultdict
 from pathlib import Path
 from zipfile import ZipFile
+
+from german_streets import is_street, is_street_phrase
 
 # Morfologik dictionaries. Languages without one check words with the dictionary of the tagger, as LanguageTool does.
 DICTIONARIES = {
@@ -49,6 +50,8 @@ PROHIBITED_LISTS = ["prohibit.txt", "hunspell/prohibit.txt", "hunspell/prohibit_
 GERMAN_PART_FLAGS = set("ohd")
 # files with words which can be attached to other words
 GERMAN_LISTS = [f"hunspell/{name}.txt" for name in ("spelling", "ignore", "spelling_custom")]
+# phrases which are ignored
+GERMAN_PHRASES = ["multitoken-ignore.txt", "multitoken-suggest.txt"]
 # files with words of German compounds, and their names in `filters/compounds.txt`
 GERMAN_COMPOUND_LISTS = {
     "words_infix_s.txt": "infix_s",
@@ -177,6 +180,32 @@ def read_replacement_pairs(path):
                 yield tuple(pair.split())
 
 
+def write_german_phrases(resources, build_dir, words, starts, middles, ends):
+    """The phrases which the speller ignores. Most of them only have words which are known anyway."""
+    starts, middles = ({part.lower() for part in parts} for parts in (starts, middles))
+    ends = {word.lower() for word in ends}
+
+    def is_rest(word):
+        return word in ends or any(word[:i] in middles and is_rest(word[i:]) for i in range(2, len(word) - 1))
+
+    def is_known(word):
+        if len(word) < 2 or word in words or word[0].lower() + word[1:] in words:
+            return True
+        lower = word.lower()
+        is_noun = word[0].isupper() and word[1:] == lower[1:]
+        return is_noun and any(lower[:i] in starts and is_rest(lower[i:]) for i in range(2, len(word) - 1))
+
+    phrases = [line for name in GERMAN_PHRASES for line in read_lines(resources / name)]
+    unknown = [
+        phrase
+        for phrase in phrases
+        if " " in phrase
+        and not is_street_phrase(phrase)
+        and not all(is_known(word) for word in re.findall(r"[^\W\d_]+", phrase))
+    ]
+    (build_dir / "tags" / "multiwords.txt").write_text("".join(f"{phrase}\n" for phrase in unknown), encoding="utf-8")
+
+
 def make_speller_lists(lt_dir, build_dir, language):
     resources = lt_dir / "org" / "languagetool" / "resource" / language
     frequencies = {}
@@ -220,16 +249,20 @@ def make_speller_lists(lt_dir, build_dir, language):
         listed = [line for name in GERMAN_LISTS for line in read_lines(resources / name) if not line.endswith("-*")]
         for word in (word for line in listed for word in expand(line)):
             flags[word] = flags.get(word, "").replace("l", "") + "l"
-        with zipfile.ZipFile(lt_dir / "libs" / "jwordsplitter.jar") as jar:
+        with ZipFile(lt_dir / "libs" / "jwordsplitter.jar") as jar:
             splitter_words = jar.read("de/danielnaber/jwordsplitter/wordsGerman.txt").decode("utf-8").split()
         # nouns are lowercase there
         for word in {form for word in splitter_words for form in (word, word[0].upper() + word[1:])}:
             flags[word] = flags.get(word, "") + "s"
         additional += read_german_stems(resources / "hunspell" / "de_DE.dic")
-        # the parts of words with hyphens are checked on their own
+        # the parts of words with hyphens are checked on their own, phrases are not
         frequencies = {
-            word: frequency for word, frequency in frequencies.items() if not re.match("-|.*-$", word)
+            word: frequency for word, frequency in frequencies.items() if not re.match("-|.*-$|.* ", word)
         }
+        parts = {part.lower() for part in starts | middles}
+        additional = [
+            word for word in additional if " " not in word and (word in frequencies or not is_street(word, parts))
+        ]
     for word in additional:
         frequencies.setdefault(word, 0)
 
@@ -238,14 +271,16 @@ def make_speller_lists(lt_dir, build_dir, language):
     prohibited = {word for line in prohibited_lines if ".*" not in line for word in expand(line)}
     # these are only wrong if there is no list with them
     prohibited |= wrong - set(additional)
-    starts = tuple(line[: -len(".*")] for line in patterns if line.endswith(".*"))
-    ends = tuple(line.partition("/")[0][len(".*") :] for line in patterns if line.startswith(".*"))
+    wrong_starts = tuple(line[: -len(".*")] for line in patterns if line.endswith(".*"))
+    wrong_ends = tuple(line.partition("/")[0][len(".*") :] for line in patterns if line.startswith(".*"))
     words = sorted(
         word
         for word in frequencies
-        if word and word not in prohibited and not word.startswith(starts) and not word.endswith(ends)
+        if word and word not in prohibited and not word.startswith(wrong_starts) and not word.endswith(wrong_ends)
     )
 
+    if language == "de":
+        write_german_phrases(resources, build_dir, set(words), starts, middles, ends)
     filters = build_dir / "filters"
     filters.mkdir(exist_ok=True)
     (filters / "speller.txt").write_text(

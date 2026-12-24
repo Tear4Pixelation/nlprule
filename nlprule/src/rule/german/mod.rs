@@ -7,9 +7,14 @@ mod agreement;
 mod case;
 mod chunker;
 mod compounds;
+mod relative_clause;
 mod speller;
+mod streets;
 mod subject_verb_agreement;
 mod verb_agreement;
+mod words;
+
+pub(crate) use words::du_casing;
 
 use super::engine::composition::MatchSentence;
 use super::engine::AntiPattern;
@@ -39,6 +44,10 @@ pub(crate) fn apply(sentence: &Sentence, resources: Resources) -> Vec<Suggestion
     suggestions.extend(verb_agreement::apply(sentence, &words, resources));
     suggestions.extend(subject_verb_agreement::apply(sentence, &words, resources));
     suggestions.extend(case::apply(sentence, &words, resources));
+    suggestions.extend(relative_clause::apply(sentence, &words, resources));
+    suggestions.extend(words::word_repeat(sentence, &words, resources));
+    suggestions.extend(words::wieder_or_wider(&words));
+    suggestions.extend(words::compound_infinitive(sentence, &words, resources));
     suggestions
 }
 
