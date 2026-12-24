@@ -26,6 +26,7 @@ pub(crate) mod priorities;
 pub mod regex_rule;
 pub(crate) mod replace;
 pub mod synthesizer;
+pub(crate) mod text;
 
 use engine::Engine;
 
