@@ -135,3 +135,6 @@ required-features = ["bin"]
 
 [[bin]]
 name = "tokens"
+
+[[bin]]
+name = "readings"

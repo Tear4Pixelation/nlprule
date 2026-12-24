@@ -38,7 +38,8 @@ for text in reference.keys() & own.keys():
                 totals[f"{kind} same correction"] += any(other[3] == hit[3] for other in matching)
             else:
                 marked = encoded[hit[1] : hit[2]].decode(errors="replace")
-                only[hit[0]].append(f"{text}  [{marked}] -> [{hit[3]}]")
+                only[hit[0]].append(f"{text}  [{marked}] -> [{hit[3]}]"
+                                    + (f" #{hit[4]}" if len(hit) > 4 and hit[4] else ""))
 print(
     f"{len(reference.keys() & own.keys())} sentences; "
     f"LanguageTool: {totals['LanguageTool']} matches, {totals['LanguageTool found']} also in nlprule, "
