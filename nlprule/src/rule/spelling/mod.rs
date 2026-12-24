@@ -547,7 +547,7 @@ fn capitalize(word: &str) -> String {
 }
 
 /// Whether the tagger knows the word
-fn is_tagged(token: &Token) -> bool {
+pub(crate) fn is_tagged(token: &Token) -> bool {
     token.word().tags().iter().any(|reading| {
         let pos = reading.pos();
         !matches!(pos.as_str(), "" | "UNKNOWN")

@@ -71,6 +71,11 @@ impl Synthesizer {
         self.forms.contains(lemma)
     }
 
+    /// All tags of the forms.
+    pub(crate) fn tags(&self) -> &[String] {
+        &self.tags
+    }
+
     /// Lookup all inflected forms of `lemma` with POS tag `pos`.
     /// Mirrors `BaseSynthesizer.lookup`.
     pub fn lookup(&self, lemma: &str, pos: &str) -> Vec<String> {
