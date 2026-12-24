@@ -210,6 +210,8 @@ pub mod preprocess {
                         name: parent.attribute("name").unwrap().to_owned(),
                         kind: parent.attribute("type").map(|x| x.to_owned()),
                         default: parent.attribute("default").map(|x| x.to_owned()),
+                        tags: parent.attribute("tags").map(|x| x.to_owned()),
+                        is_goal_specific: parent.attribute("is_goal_specific").map(|x| x.to_owned()),
                     })
                 } else {
                     None
@@ -228,6 +230,8 @@ pub struct Group {
     pub default: Option<String>,
     /// Rule metadata tag (LT 6.x), e.g. "picky".
     pub tags: Option<String>,
+    pub is_goal_specific: Option<String>,
+    pub min_prev_matches: Option<String>,
     pub n: usize,
 }
 
@@ -237,6 +241,41 @@ pub struct Category {
     pub name: String,
     pub kind: Option<String>,
     pub default: Option<String>,
+    /// Rule metadata tags like on a rule, e.g. "picky".
+    pub tags: Option<String>,
+    pub is_goal_specific: Option<String>,
+}
+
+/// Whether a rule only runs if it is requested, by the attributes of the rule, its group and its category. Rules for
+/// texts with a specific goal, and rules which need several matches in the whole text are off, too.
+pub fn is_off(rule: &Rule, group: Option<&Group>, category: &Category) -> bool {
+    let defaults = [
+        rule.default.as_deref(),
+        group.and_then(|group| group.default.as_deref()),
+        category.default.as_deref(),
+    ];
+    let tags = [
+        rule.tags.as_deref(),
+        group.and_then(|group| group.tags.as_deref()),
+        category.tags.as_deref(),
+    ];
+    let min_previous_matches = [
+        rule.min_prev_matches.as_deref(),
+        group.and_then(|group| group.min_prev_matches.as_deref()),
+    ];
+    // the innermost element decides
+    let is_goal_specific = rule
+        .is_goal_specific
+        .as_deref()
+        .or_else(|| group.and_then(|group| group.is_goal_specific.as_deref()))
+        .or_else(|| category.is_goal_specific.as_deref());
+    defaults.iter().any(|default| match default {
+        Some("off") | Some("temp_off") => true,
+        Some("on") | None => false,
+        Some(default) => panic!("unknown `default` value: {}", default),
+    }) || tags.iter().flatten().any(|tags| tags.split_whitespace().any(|tag| tag == "picky"))
+        || min_previous_matches.iter().flatten().any(|count| *count != "0")
+        || is_goal_specific == Some("true")
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -637,6 +676,8 @@ pub struct RuleGroup {
     pub tone_tags: Option<String>,
     #[serde(default, rename = "min_prev_matches")]
     pub min_prev_matches: Option<String>,
+    #[serde(default)]
+    pub is_goal_specific: Option<String>,
     #[serde(rename = "rule")]
     pub rules: Vec<Rule>,
 }
@@ -682,6 +723,7 @@ pub struct DisambiguationMatch {
     pub no: usize,
     pub postag: Option<String>,
     pub postag_regexp: Option<String>,
+    pub postag_replace: Option<String>,
     /// Case conversion of the referenced token's text; accepted but unused.
     pub case_conversion: Option<String>,
     /// Element content: the literal text the referenced token must have.
@@ -742,6 +784,10 @@ pub struct DisambiguationRuleGroup {
     /// Rule metadata tag (LT 6.x), e.g. "picky".
     #[serde(default)]
     pub tags: Option<String>,
+    #[serde(default)]
+    pub is_goal_specific: Option<String>,
+    #[serde(default)]
+    pub min_prev_matches: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -790,6 +836,8 @@ macro_rules! flatten_group {
             default: $rulegroup.default,
             name: $rulegroup.name,
             tags: $rulegroup.tags,
+            is_goal_specific: $rulegroup.is_goal_specific,
+            min_prev_matches: $rulegroup.min_prev_matches,
             n: 0,
         };
 
@@ -1625,6 +1673,12 @@ pub fn extract_regex_rule_defs(raw_xml: &str) -> Vec<crate::rule::regex_rule::Re
             .unwrap_or(false)
     }
 
+    /// Like [is_off]
+    fn needs_request(node: roxmltree::Node) -> bool {
+        let is_goal_specific = node.ancestors().find_map(|node| node.attribute("is_goal_specific"));
+        is_goal_specific == Some("true") || node.attribute("min_prev_matches").map_or(false, |count| count != "0")
+    }
+
     // build one def from a <rule> element that has a direct <regexp> child
     fn def_from_rule(
         rule: roxmltree::Node,
@@ -1710,6 +1764,8 @@ pub fn extract_regex_rule_defs(raw_xml: &str) -> Vec<crate::rule::regex_rule::Re
             suggestions,
             message,
             enabled,
+            mark: regexp.attribute("mark").and_then(|mark| mark.parse().ok()).unwrap_or(0),
+            variant: None,
         })
     }
 
@@ -1721,6 +1777,7 @@ pub fn extract_regex_rule_defs(raw_xml: &str) -> Vec<crate::rule::regex_rule::Re
         .filter(|c| c.is_element() && c.tag_name().name() == "category")
     {
         let category_id = node.attribute("id").unwrap_or("MISC").to_string();
+        let category_on = default_on(node) && !has_picky(node);
 
         for group_or_rule in node
             .children()
@@ -1738,7 +1795,10 @@ pub fn extract_regex_rule_defs(raw_xml: &str) -> Vec<crate::rule::regex_rule::Re
                     Some(id) => id.to_string(),
                     None => continue,
                 };
-                let enabled = default_on(group_or_rule) && !has_picky(group_or_rule);
+                let enabled = category_on
+                    && default_on(group_or_rule)
+                    && !has_picky(group_or_rule)
+                    && !needs_request(group_or_rule);
                 let source = format!("{}/{}/{}", category_id, rule_id, 0);
                 if let Some(def) = def_from_rule(group_or_rule, regexp, source, enabled) {
                     defs.push(def);
@@ -1746,7 +1806,7 @@ pub fn extract_regex_rule_defs(raw_xml: &str) -> Vec<crate::rule::regex_rule::Re
             } else {
                 // rulegroup
                 let group_id = group_or_rule.attribute("id").unwrap_or_default().to_string();
-                let group_on = default_on(group_or_rule);
+                let group_on = category_on && default_on(group_or_rule) && !needs_request(group_or_rule);
                 let group_picky = has_picky(group_or_rule);
                 let mut n = 0usize;
                 for child in group_or_rule
@@ -1764,7 +1824,7 @@ pub fn extract_regex_rule_defs(raw_xml: &str) -> Vec<crate::rule::regex_rule::Re
                     };
                     let sub_id = child.attribute("id").map(|x| x.to_string());
                     let enabled =
-                        default_on(child) && group_on && !group_picky && !has_picky(child);
+                        default_on(child) && group_on && !group_picky && !has_picky(child) && !needs_request(child);
                     let source = match &sub_id {
                         Some(sub) => format!("{}/{}/{}", category_id, sub, 0),
                         None => format!("{}/{}/{}", category_id, group_id, idx),

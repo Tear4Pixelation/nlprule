@@ -1,6 +1,6 @@
 use std::{ops::Range, sync::Arc};
 
-use super::{structure, Error};
+use super::{structure, word_list::WordList, Error};
 use crate::{tokenizer::tag::Tagger, types::*};
 use crate::utils::{
     self,
@@ -9,6 +9,7 @@ use crate::utils::{
     regex::Regex,
 };
 use lazy_static::lazy_static;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 pub use structure::{read_disambiguation_rules, read_rules};
@@ -27,88 +28,53 @@ fn max_matches() -> usize {
     20
 }
 
-/// The words matched by each regex, as indices of the word list. Only used to speed up further compilations.
-#[derive(Serialize, Deserialize, Debug)]
-pub(crate) struct RegexCache {
-    cache: DefaultHashMap<u64, Option<Vec<u32>>>,
-    // this is compared with the hash of the word list
-    word_hash: u64,
-}
-
-impl RegexCache {
-    pub fn new(word_hash: u64) -> Self {
-        RegexCache {
-            cache: DefaultHashMap::default(),
-            word_hash,
-        }
-    }
-
-    pub fn word_hash(&self) -> &u64 {
-        &self.word_hash
-    }
-
-    pub(crate) fn get(&self, key: &u64) -> Option<&Option<Vec<u32>>> {
-        self.cache.get(key)
-    }
-
-    pub(crate) fn insert(&mut self, key: u64, value: Option<Vec<u32>>) {
-        self.cache.insert(key, value);
-    }
-}
-
 pub(crate) struct BuildInfo {
     tagger: Arc<Tagger>,
-    /// All known words, sorted.
-    words: Vec<String>,
-    word_indices: Vec<u32>,
-    /// lowercased word -> indices of all words which only differ in their case
+    words: WordList,
+    /// lowercased word -> indices of all words which only differ in their case from it
     casings: DefaultHashMap<String, Vec<u32>>,
     /// index of a word -> its ID, for the words in any [IntSet] so far
     ids: DefaultHashMap<u32, WordIdInt>,
-    regex_cache: RegexCache,
+    /// hash of a matcher -> the indices of the words it matches, `None` if there are too many
+    matched_words: DefaultHashMap<u64, Option<Vec<u32>>>,
     synthesizer: Option<Arc<crate::rule::synthesizer::Synthesizer>>,
     lang: String,
 }
 
 impl BuildInfo {
-    pub fn new(tagger: Arc<Tagger>, words: Vec<String>, regex_cache: RegexCache) -> Self {
-        let word_indices: Vec<_> = (0..words.len() as u32).collect();
+    pub fn new(tagger: Arc<Tagger>, words: WordList) -> Self {
         let mut casings: DefaultHashMap<String, Vec<u32>> = DefaultHashMap::default();
-        for index in &word_indices {
-            casings
-                .entry(words[*index as usize].to_lowercase())
-                .or_default()
-                .push(*index);
+        for index in 0..words.len() {
+            let word = words.get(index);
+            let is_changed = |char: char| char.to_lowercase().next() != Some(char);
+            if word.chars().any(is_changed) {
+                casings.entry(word.to_lowercase()).or_default().push(index);
+            }
         }
         let mut ids = DefaultHashMap::default();
-        assert!(words[0].is_empty());
         ids.insert(0, WordIdInt::EMPTY);
 
         BuildInfo {
             tagger,
             words,
-            word_indices,
             casings,
             ids,
-            regex_cache,
+            matched_words: Default::default(),
             synthesizer: None,
             lang: String::new(),
         }
     }
 
-    /// The word with this index.
-    pub fn word(&self, index: u32) -> &str {
-        &self.words[index as usize]
-    }
-
-    /// The indices of all words.
-    pub fn word_indices(&self) -> &[u32] {
-        &self.word_indices
+    /// All known words.
+    pub fn words(&self) -> &WordList {
+        &self.words
     }
 
     /// Indices of all words which are equal to the lowercased word, ignoring the case.
-    pub fn words_ignoring_case(&self, lower: &str) -> &[u32] {
-        self.casings.get(lower).map_or(&[], |words| words.as_slice())
+    pub fn words_ignoring_case(&self, lower: &str) -> Vec<u32> {
+        let mut indices = self.casings.get(lower).cloned().unwrap_or_default();
+        indices.extend(self.words.find(lower));
+        indices
     }
 
     /// Converts indices to IDs. Words get their ID when they are first used.
@@ -125,14 +91,12 @@ impl BuildInfo {
 
     /// The IDs of all words after everything is built, see [Tagger::word_ids].
     pub fn word_ids(&self) -> Dictionary {
-        let words = self.word_indices.iter().zip(&self.words);
-        Dictionary::new(words.filter(|(_, word)| !word.is_empty()).filter_map(|(index, word)| {
-            let id = match self.ids.get(index) {
-                Some(id) => *id,
-                None if self.tagger.readings.contains(word) => return None,
-                None => WordIdInt::IN_NO_SET,
-            };
-            Some((word.clone(), id.to_bytes().to_vec()))
+        let indices = (1..self.words.len()).into_par_iter().filter(|index| {
+            self.ids.contains_key(index) || !self.tagger.readings.contains(self.words.get(*index))
+        });
+        Dictionary::new(indices.collect::<Vec<u32>>().iter().map(|index| {
+            let id = self.ids.get(index).copied().unwrap_or(WordIdInt::IN_NO_SET);
+            (self.words.get(*index).to_string(), id.to_bytes().to_vec())
         }))
     }
 
@@ -140,8 +104,8 @@ impl BuildInfo {
         &self.tagger
     }
 
-    pub fn mut_regex_cache(&mut self) -> &mut RegexCache {
-        &mut self.regex_cache
+    pub fn matched_words(&mut self) -> &mut DefaultHashMap<u64, Option<Vec<u32>>> {
+        &mut self.matched_words
     }
 
     pub fn set_lang(&mut self, lang: String) {
@@ -540,48 +504,6 @@ fn parse_token(
     Ok(parts)
 }
 
-/// Converts a Java regex replacement string (`$1`, `${name}`) to the syntax
-/// understood by the onig / fancy-regex backends (`\1`).
-fn java_replacement(replacement: &str) -> String {
-    let mut out = String::with_capacity(replacement.len());
-    let mut chars = replacement.chars().peekable();
-
-    while let Some(c) = chars.next() {
-        if c == '$' {
-            if chars.peek() == Some(&'{') {
-                chars.next();
-                for c in chars.by_ref() {
-                    if c == '}' {
-                        break;
-                    }
-                    out.push(c);
-                }
-                out = format!("\\{}", out);
-            } else {
-                let mut digits = String::new();
-                while let Some(&d) = chars.peek() {
-                    if d.is_ascii_digit() {
-                        digits.push(d);
-                        chars.next();
-                    } else {
-                        break;
-                    }
-                }
-                if digits.is_empty() {
-                    out.push('$');
-                } else {
-                    out.push('\\');
-                    out.push_str(&digits);
-                }
-            }
-        } else {
-            out.push(c);
-        }
-    }
-
-    out
-}
-
 fn parse_match(m: structure::Match, engine: &Engine, info: &mut BuildInfo) -> Result<Match, Error> {
     let id = m
         .no
@@ -593,11 +515,7 @@ fn parse_match(m: structure::Match, engine: &Engine, info: &mut BuildInfo) -> Re
             Some("yes") => Some(PosTagSelector::Regex {
                 regex: Regex::from_java_regex(&postag, true, true)?,
                 raw: postag.clone(),
-                replace: m.postag_replace
-                    .as_deref()
-                    .map(java_replacement)
-                    .map(Some)
-                    .unwrap_or(None),
+                replace: m.postag_replace.clone(),
             }),
             None | Some("no") => Some(PosTagSelector::Exact(postag)),
             x => panic!("unknown postag_regex value {:?}", x),
@@ -609,7 +527,7 @@ fn parse_match(m: structure::Match, engine: &Engine, info: &mut BuildInfo) -> Re
     let regex_replacer = match (m.regexp_match, m.regexp_replace) {
         (Some(regex_match), Some(regex_replace)) => Some((
             Regex::from_java_regex(&regex_match, false, true)?,
-            java_replacement(&regex_replace),
+            regex_replace,
         )),
         _ => None,
     };
@@ -1177,6 +1095,7 @@ impl Rule {
             // fields below need information from rule group / category, so are set later
             id: Index::default(),
             name: String::new(),
+            variant: None,
             category_name: String::new(),
             category_type: None,
             enabled: true,
@@ -1561,6 +1480,45 @@ fn parse_pos_filter(postag: &str, postag_regexp: Option<&str>, info: &mut BuildI
     }
 }
 
+/// The `match` in an action, a port of `MatchState.filterReadings` of LanguageTool
+fn parse_selector(
+    selector: structure::DisambiguationMatch,
+    info: &mut BuildInfo,
+) -> Result<Disambiguation, Error> {
+    let postag = selector.postag.as_deref();
+    if let Some(lemma) = selector.content {
+        return Ok(Disambiguation::KeepLemma(owned::WordData::new(
+            info.tagger.id_word(lemma.as_str().trim().into()).to_owned_id(),
+            info.tagger.id_tag(postag.unwrap_or("")).to_owned_id(),
+        )));
+    }
+    let postag = postag.ok_or_else(|| Error::Unexpected("`match` without a tag".into()))?;
+    if selector.postag_regexp.as_deref() != Some("yes") {
+        return Ok(Disambiguation::ReplaceTag(info.tagger.id_tag(postag).to_owned_id()));
+    }
+
+    let replacement = match &selector.postag_replace {
+        Some(replacement) => replacement,
+        None => return Ok(Disambiguation::FilterAll(vec![Some(parse_pos_filter(postag, Some("yes"), info))])),
+    };
+    let regex = Regex::from_java_regex(postag, true, true)?;
+    let mut tags = Vec::new();
+    for tag in info.tagger.tag_store().left_values().filter(|tag| regex.is_match(tag)) {
+        let replaced = regex.replace_all(tag, replacement);
+        // a tag which no word has can only be in the store if a rule needs it
+        if info.tagger.tag_store().contains_left(&replaced) {
+            tags.push((
+                info.tagger.id_tag(tag).to_owned_id(),
+                info.tagger.id_tag(&replaced).to_owned_id(),
+            ));
+        } else {
+            log::warn!("The tag {} of {} is not known.", replaced, tag);
+        }
+    }
+    tags.sort_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
+    Ok(Disambiguation::MapTags(tags))
+}
+
 impl DisambiguationRule {
     pub(crate) fn from_rule_structure(
         data: structure::DisambiguationRule,
@@ -1597,69 +1555,37 @@ impl DisambiguationRule {
             })
             .unwrap_or_default();
 
-        let word_datas: Vec<_> = if let Some(wds) = data.disambig.word_datas {
-            wds.into_iter()
-                .map(|part| match part {
-                    structure::DisambiguationPart::WordData(x) => Ok(either::Left(
-                        owned::WordData::from_structure(x, info),
-                    )),
-                    structure::DisambiguationPart::Match(x) => {
-                        if x.content.is_some() {
-                            return Err(Error::Unimplemented(
-                                "text content in `match` of a disambiguation is not supported."
-                                    .into(),
-                            ));
-                        }
-
-                        Ok(either::Right(parse_pos_filter(
-                            &x.postag.clone().expect("match must have a postag"),
-                            x.postag_regexp.as_deref(),
-                            info,
-                        )))
-                    }
-                })
-                .collect::<Result<Vec<_>, Error>>()?
-        } else {
-            Vec::new()
-        };
+        let mut word_datas = Vec::new();
+        let mut selector = None;
+        for part in data.disambig.word_datas.unwrap_or_default() {
+            match part {
+                structure::DisambiguationPart::WordData(x) => {
+                    word_datas.push(owned::WordData::from_structure(x, info))
+                }
+                structure::DisambiguationPart::Match(x) => selector = Some(x),
+            }
+        }
+        let postag = data.disambig.postag.as_deref();
+        let tag_id = |postag: &str, info: &BuildInfo| info.tagger.id_tag(postag).to_owned_id();
 
         let disambiguations = match data.disambig.action.as_deref() {
-            Some("remove") => {
-                if let Some(postag) = data.disambig.postag.as_ref() {
-                    Ok(Disambiguation::Remove(vec![either::Right(
-                        parse_pos_filter(postag, Some("yes"), info),
-                    )]))
-                } else {
-                    Ok(Disambiguation::Remove(word_datas.into_iter().collect()))
+            Some("remove") => Ok(match postag {
+                Some(postag) if word_datas.is_empty() => {
+                    Disambiguation::RemoveTag(parse_pos_filter(postag, Some("yes"), info))
                 }
+                _ => Disambiguation::Remove(word_datas),
+            }),
+            Some("add") => Ok(Disambiguation::Add(word_datas)),
+            Some("filter") if selector.is_none() => {
+                let postag = postag.ok_or_else(|| Error::Unexpected("`filter` needs a tag".into()))?;
+                Ok(Disambiguation::Filter(parse_pos_filter(postag, Some("yes"), info)))
             }
-            Some("add") => {
-                if let Some(postag) = data.disambig.postag.as_ref() {
-                    // add a reading with the given POS; the lemma defaults to the
-                    // matched token text at runtime (see Disambiguation::Add)
-                    let lemma = info.tagger.id_word("".into()).to_owned_id();
-                    let pos = info.tagger.id_tag(postag).to_owned_id();
-                    Ok(Disambiguation::Add(vec![owned::WordData::new(
-                        lemma, pos,
-                    )]))
-                } else {
-                    Ok(Disambiguation::Add(
-                        word_datas
-                            .into_iter()
-                            .map(|x| x.left().expect("match not supported for `add`"))
-                            .collect(),
-                    ))
-                }
-            }
-            Some("replace") => Ok(Disambiguation::Replace(
-                word_datas
-                    .into_iter()
-                    .map(|x| {
-                        x.left()
-                            .expect("match not supported for `replace` disambiguation")
-                    })
-                    .collect(),
-            )),
+            None | Some("replace") | Some("filter") => match (selector, postag) {
+                _ if !word_datas.is_empty() => Ok(Disambiguation::Replace(word_datas)),
+                (Some(selector), _) => parse_selector(selector, info),
+                (None, Some(postag)) => Ok(Disambiguation::ReplaceTag(tag_id(postag, info))),
+                (None, None) => Err(Error::Unexpected("`replace` without a reading".into())),
+            },
             Some("addchunk") => {
                 // the chunk tag comes from the postag attribute or the wd list
                 let mut tags = raw_chunk_tags;
@@ -1688,31 +1614,31 @@ impl DisambiguationRule {
                                 };
 
                                 marker_disambig.push(token.postag.as_ref().map(|x| {
-                                    either::Right(parse_pos_filter(
+                                    parse_pos_filter(
                                         x,
                                         token.postag_regexp.as_deref(),
                                         info,
-                                    ))
+                                    )
                                 }));
                             }
                         }
                         structure::PatternPart::Token(token) => {
                             disambig.push(token.postag.as_ref().map(|x| {
-                                either::Right(parse_pos_filter(
+                                parse_pos_filter(
                                     x,
                                     token.postag_regexp.as_deref(),
                                     info,
-                                ))
+                                )
                             }))
                         }
                         structure::PatternPart::And(tokens)
                         | structure::PatternPart::Or(tokens) => {
                             disambig.push(tokens.tokens[0].postag.as_ref().map(|x| {
-                                either::Right(parse_pos_filter(
+                                parse_pos_filter(
                                     x,
                                     tokens.tokens[0].postag_regexp.as_deref(),
                                     info,
-                                ))
+                                )
                             }))
                         }
                         structure::PatternPart::Feature(_) => {}
@@ -1727,27 +1653,7 @@ impl DisambiguationRule {
                     disambig
                 };
 
-                Ok(Disambiguation::Filter(
-                    disambiguations.into_iter().collect(),
-                    info.tagger().lang_options().retain_last,
-                ))
-            }
-            Some("filter") => {
-                if let Some(postag) = data.disambig.postag.as_ref() {
-                    Ok(Disambiguation::Filter(
-                        vec![Some(either::Right(parse_pos_filter(
-                            postag,
-                            Some("yes"),
-                            info,
-                        )))],
-                        info.tagger().lang_options().retain_last,
-                    ))
-                } else {
-                    Ok(Disambiguation::Filter(
-                        word_datas.into_iter().map(Some).collect(),
-                        info.tagger().lang_options().retain_last,
-                    ))
-                }
+                Ok(Disambiguation::FilterAll(disambiguations))
             }
             Some("unify") => {
                 let mut mask = Vec::new();
@@ -1801,22 +1707,6 @@ impl DisambiguationRule {
                 };
 
                 Ok(Disambiguation::Unify(unify_filters.clone(), disambig, mask))
-            }
-            None => {
-                if let Some(postag) = data.disambig.postag.as_ref() {
-                    Ok(Disambiguation::Filter(
-                        vec![Some(either::Left(owned::WordData::new(
-                            info.tagger.id_word("".into()).to_owned_id(),
-                            info.tagger.id_tag(postag).to_owned_id(),
-                        )))],
-                        info.tagger().lang_options().retain_last,
-                    ))
-                } else {
-                    Ok(Disambiguation::Filter(
-                        word_datas.into_iter().map(Some).collect(),
-                        info.tagger().lang_options().retain_last,
-                    ))
-                }
             }
             Some(x) => Err(Error::Unimplemented(format!("action {}", x))),
         }?;

@@ -50,7 +50,7 @@ pub(crate) fn tagger_lang_options(lang_code: &str) -> Option<TaggerLangOptions> 
     TAGGER_LANG_OPTIONS.get(lang_code).cloned()
 }
 
-pub(crate) use regex::from_java_regex;
+pub(crate) use regex::{from_java_regex, normalize_classes};
 
 mod regex {
     use std::collections::HashMap;
@@ -310,6 +310,48 @@ mod regex {
         };
     }
 
+    /// Rewrites two things in character classes which only Java understands like this: `\p{Punct}` is only the
+    /// punctuation of ASCII, and a hyphen after a predefined class is no range, as in `[\p{Punct}-–]`.
+    pub fn normalize_classes(regex: &str) -> String {
+        const PUNCTUATION: &str = r"!-/:-@\[-`{-~";
+        let mut out = String::with_capacity(regex.len());
+        let mut depth = 0;
+        let mut rest = regex;
+        while let Some(char) = rest.chars().next() {
+            let mut length = char.len_utf8();
+            let mut is_predefined = false;
+            if char == '\\' {
+                length += rest[length..].chars().next().map_or(0, char::len_utf8);
+                is_predefined = depth > 0 && matches!(&rest[1..length], "s" | "S" | "d" | "D" | "w" | "W");
+                if matches!(&rest[1..length], "p" | "P") && rest[length..].starts_with('{') {
+                    length = rest.find('}').map_or(rest.len(), |end| end + 1);
+                    is_predefined = depth > 0;
+                }
+            }
+            let part = &rest[..length];
+            rest = &rest[length..];
+            match part {
+                "[" => depth += 1,
+                "]" if depth > 0 => {
+                    depth -= 1;
+                    // the end of a class inside of another one
+                    is_predefined = depth > 0;
+                }
+                _ => {}
+            }
+            match part {
+                r"\p{Punct}" if depth > 0 => out.push_str(PUNCTUATION),
+                r"\p{Punct}" => out.push_str(&format!("[{}]", PUNCTUATION)),
+                _ => out.push_str(part),
+            }
+            if is_predefined && rest.starts_with('-') && !rest.starts_with("-]") {
+                out.push_str("\\-");
+                rest = &rest[1..];
+            }
+        }
+        out
+    }
+
     /// Does a good effort of converting Java Regexes to regular expressions
     /// usable by `oniguruma` / `fancy-regex`.
     pub fn from_java_regex(
@@ -317,7 +359,7 @@ mod regex {
         case_sensitive: bool,
         full_match: bool,
     ) -> Result<String, Error> {
-        let mut regex = in_regex.to_owned();
+        let mut regex = normalize_classes(in_regex);
         // decode Java surrogate pairs (`\ud83c\udc00`) to astral code
         // points (`\u{1f000}`); regex-syntax rejects lone surrogates
         // (de KOMMA_ZWISCHEN emoji classes)
@@ -894,33 +936,87 @@ mod fr_regex_tests {
     }
 }
 
-/// Compiles a regex with a faster engine if it is so simple that both engines treat it the same way.
-pub fn fast_regex(regex: &str) -> Option<::regex::Regex> {
+/// A regex without lookaround, for an engine based on automatons, and whether it ignores the case. It matches the same
+/// texts as the original regex as a whole, or some more. `None` if it is too complex.
+pub fn wider_regex(regex: &str) -> Option<(String, bool)> {
     let (regex, ignores_case) = match regex.strip_suffix("(?i)") {
         Some(regex) => (regex, true),
         None => (regex, false),
     };
-    let has_special_syntax = regex.contains('\\')
-        // options, lookaround and possessive or lazy quantifiers
-        || regex.replace("(?:", "(").contains("(?")
-        || ["*+", "++", "?+", "}+", "*?", "+?", "??", "}?"].iter().any(|part| regex.contains(part));
+    let mut result = String::new();
+    let mut chars = regex.chars().peekable();
     let mut in_class = false;
-    let mut previous = ' ';
-    for char in regex.chars() {
+    let mut after_quantifier = false;
+    // number of open groups inside of a lookaround, which is not in the result
+    let mut skipped_groups = 0;
+    while let Some(char) = chars.next() {
+        let mut part = char.to_string();
+        let mut is_quantifier = false;
         match char {
+            '\\' => match chars.next()? {
+                // word boundaries
+                'b' | 'B' if !in_class => part.clear(),
+                escaped if escaped.is_ascii_punctuation() || "dDwWsS".contains(escaped) => part.push(escaped),
+                // the name of the property is in braces
+                escaped @ ('p' | 'P') if chars.peek() == Some(&'{') => {
+                    part.push(escaped);
+                    while !part.ends_with('}') {
+                        part.push(chars.next()?);
+                    }
+                }
+                _ => return None,
+            },
+            // nested classes, and operators of classes
             '[' if in_class => return None,
+            '&' | '~' | '-' if in_class && chars.peek() == Some(&char) => return None,
             '[' => in_class = true,
             ']' => in_class = false,
-            '&' | '~' | '-' if in_class && previous == char => return None,
+            _ if in_class => {}
+            '(' => {
+                let rest: String = chars.clone().take(3).collect();
+                if skipped_groups > 0 || ["?=", "?!", "?<=", "?<!"].iter().any(|start| rest.starts_with(start)) {
+                    skipped_groups += 1;
+                } else if rest.starts_with("?>") {
+                    chars.next();
+                    chars.next();
+                    part.push_str("?:");
+                }
+            }
+            ')' if skipped_groups > 0 => {
+                skipped_groups -= 1;
+                continue;
+            }
+            // lazy and possessive quantifiers
+            '?' | '+' if after_quantifier => {
+                after_quantifier = false;
+                continue;
+            }
+            '?' if result.ends_with('(') => {}
+            '*' | '+' | '?' | '}' => is_quantifier = true,
             _ => {}
         }
-        previous = char;
+        after_quantifier = is_quantifier;
+        if skipped_groups == 0 {
+            result.push_str(&part);
+        }
     }
-    if has_special_syntax {
-        return None;
+    Some((result, ignores_case))
+}
+
+#[cfg(test)]
+mod class_tests {
+    use super::{from_java_regex, normalize_classes};
+    use crate::utils::regex::Regex;
+
+    #[test]
+    fn classes_are_like_in_java() {
+        assert_eq!(normalize_classes(r"[\w-–]\s-x[a-z]"), r"[\w\-–]\s-x[a-z]");
+        let regex = Regex::new(from_java_regex(r"[\p{Punct}-−–„&&[^!\.]]", true, true).unwrap());
+        for char in [",", "-", "–", "„", "?"] {
+            assert!(regex.is_match(char), "{}", char);
+        }
+        for char in ["!", ".", "«", "a"] {
+            assert!(!regex.is_match(char), "{}", char);
+        }
     }
-    ::regex::RegexBuilder::new(regex)
-        .case_insensitive(ignores_case)
-        .build()
-        .ok()
 }

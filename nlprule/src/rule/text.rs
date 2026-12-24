@@ -1,0 +1,889 @@
+//! Rules about punctuation, whitespace and repeated words which many languages share.
+//! Ports of the Java rules of [LanguageTool](https://languagetool.org) (LGPL 2.1 or later). Languages which are not in
+//! [Config::of] still use the older versions in `builtins`.
+
+use crate::types::*;
+use crate::utils::regex::Regex;
+use once_cell::sync::Lazy;
+
+/// Which of the rules a language has, see `getRelevantRules` of its class
+struct Config {
+    /// `CommaWhitespaceRule`, and whether it checks the space around quotes
+    comma_whitespace: Option<bool>,
+    double_punctuation: bool,
+    word_repeat: bool,
+    /// `GenericUnpairedBracketsRule`: its ID and the pairs
+    brackets: Option<(&'static str, &'static [(&'static str, &'static str)])>,
+    french_whitespace: bool,
+    /// `SentenceWhitespaceRule`
+    sentence_whitespace: bool,
+    /// `WhitespaceBeforePunctuationRule`
+    whitespace_before_punctuation: bool,
+    /// `QuestionMarkRule` of Spanish
+    inverted_marks: bool,
+}
+
+const IBERIAN_BRACKETS: &[(&str, &str)] =
+    &[("[", "]"), ("(", ")"), ("{", "}"), ("“", "”"), ("«", "»"), ("\"", "\""), ("'", "'"), ("‘", "’")];
+
+impl Config {
+    fn of(language: &str) -> Option<Self> {
+        let config = Config {
+            comma_whitespace: Some(true),
+            double_punctuation: true,
+            word_repeat: false,
+            brackets: None,
+            french_whitespace: false,
+            sentence_whitespace: true,
+            whitespace_before_punctuation: false,
+            inverted_marks: false,
+        };
+        Some(match language {
+            "fr" => Config {
+                comma_whitespace: Some(false),
+                brackets: Some(("UNPAIRED_BRACKETS", &[("[", "]"), ("(", ")"), ("{", "}")])),
+                french_whitespace: true,
+                ..config
+            },
+            "pl" => Config {
+                double_punctuation: false,
+                word_repeat: true,
+                brackets: Some((
+                    "PL_UNPAIRED_BRACKETS",
+                    &[("[", "]"), ("(", ")"), ("{", "}"), ("„", "”"), ("»", "«"), ("\"", "\"")],
+                )),
+                ..config
+            },
+            "br" => config,
+            "eo" => Config {
+                word_repeat: true,
+                brackets: Some((
+                    "UNPAIRED_BRACKETS",
+                    &[("[", "]"), ("(", ")"), ("{", "}"), ("\"", "\""), ("'", "'")],
+                )),
+                ..config
+            },
+            "ga" => Config {
+                word_repeat: true,
+                brackets: Some((
+                    "UNPAIRED_BRACKETS",
+                    &[("[", "]"), ("(", ")"), ("{", "}"), ("\"", "\""), ("“", "”")],
+                )),
+                ..config
+            },
+            "pt" => Config {
+                word_repeat: true,
+                brackets: Some((
+                    "UNPAIRED_BRACKETS",
+                    &[("[", "]"), ("(", ")"), ("{", "}"), ("\"", "\""), ("“", "”")],
+                )),
+                ..config
+            },
+            "es" => Config {
+                word_repeat: true,
+                brackets: Some(("ES_UNPAIRED_BRACKETS", IBERIAN_BRACKETS)),
+                sentence_whitespace: false,
+                inverted_marks: true,
+                ..config
+            },
+            "ca" => Config {
+                word_repeat: true,
+                brackets: Some(("UNPAIRED_BRACKETS", IBERIAN_BRACKETS)),
+                ..config
+            },
+            "gl" => Config {
+                brackets: Some((
+                    "UNPAIRED_BRACKETS",
+                    &[
+                        ("[", "]"), ("(", ")"), ("{", "}"), ("“", "”"), ("«", "»"), ("»", "«"), ("‘", "’"),
+                        ("\"", "\""), ("'", "'"),
+                    ],
+                )),
+                ..config
+            },
+            "it" => Config {
+                word_repeat: true,
+                brackets: Some((
+                    "UNPAIRED_BRACKETS",
+                    &[("[", "]"), ("(", ")"), ("{", "}"), ("»", "«"), ("«", "»")],
+                )),
+                sentence_whitespace: false,
+                whitespace_before_punctuation: true,
+                ..config
+            },
+            "ro" => Config {
+                word_repeat: true,
+                brackets: Some((
+                    "UNPAIRED_BRACKETS",
+                    &[("[", "]"), ("(", ")"), ("{", "}"), ("„", "”"), ("«", "»"), ("»", "«")],
+                )),
+                sentence_whitespace: false,
+                ..config
+            },
+            "ast" => Config {
+                brackets: Some((
+                    "UNPAIRED_BRACKETS",
+                    &[("[", "]"), ("(", ")"), ("{", "}"), ("\"", "\""), ("'", "'")],
+                )),
+                sentence_whitespace: false,
+                ..config
+            },
+            _ => return None,
+        })
+    }
+}
+
+/// Whether the rules of this module are used for the language
+pub(crate) fn is_supported(language: Option<&str>) -> bool {
+    language.map_or(false, |language| Config::of(language).is_some())
+}
+
+/// The IDs of the rules of a language
+pub(crate) fn ids(language: Option<&str>) -> Vec<&'static str> {
+    let config = match language.and_then(Config::of) {
+        Some(config) => config,
+        None => return Vec::new(),
+    };
+    let rules = [
+        (true, "WHITESPACE_RULE"),
+        (config.sentence_whitespace, "SENTENCE_WHITESPACE"),
+        (config.comma_whitespace.is_some(), "COMMA_PARENTHESIS_WHITESPACE"),
+        (config.double_punctuation, "DOUBLE_PUNCTUATION"),
+        (config.word_repeat, crate::builtins::repeat_rule_id(language)),
+        (config.french_whitespace, "FRENCH_WHITESPACE"),
+        (config.whitespace_before_punctuation, "WHITESPACE_PUNCTUATION"),
+        (config.inverted_marks, "ES_QUESTION_MARK"),
+    ];
+    let mut ids: Vec<_> = rules.iter().filter(|(is_used, _)| *is_used).map(|(_, id)| *id).collect();
+    ids.extend(config.brackets.map(|(id, _)| id));
+    ids
+}
+
+/// A word or a single whitespace character
+struct Part<'t> {
+    text: &'t str,
+    start: Position,
+    end: Position,
+    is_whitespace: bool,
+    /// `None` for whitespace
+    token: Option<&'t Token<'t>>,
+}
+
+impl Part<'_> {
+    fn is_immunized(&self) -> bool {
+        self.token.map_or(false, has_immunity)
+    }
+}
+
+fn has_immunity(token: &Token) -> bool {
+    token.chunks().iter().any(|chunk| chunk == "_immunized")
+}
+
+/// The words and the whitespace of a sentence, like `getTokens` of LanguageTool
+fn parts<'t>(sentence: &'t Sentence<'t>) -> Vec<Part<'t>> {
+    let mut parts = Vec::new();
+    let mut tokens = sentence.iter().peekable();
+    let mut position = sentence.span().start();
+    let text = sentence.text();
+    let offset = position.byte;
+
+    while position.byte - offset < text.len() {
+        let index = position.byte - offset;
+        if tokens.peek().map_or(false, |token| token.span().byte().start <= position.byte) {
+            let token = tokens.next().unwrap();
+            let end = token.span().end();
+            parts.push(Part {
+                text: token.word().as_str(),
+                start: token.span().start(),
+                end,
+                is_whitespace: false,
+                token: Some(token),
+            });
+            position = end;
+            // the span of a word can end inside a variation selector
+            while !text.is_char_boundary(position.byte - offset) {
+                position.byte += 1;
+            }
+            continue;
+        }
+        let char = text[index..].chars().next().unwrap();
+        let end = Position {
+            byte: position.byte + char.len_utf8(),
+            char: position.char + 1,
+        };
+        if char != '\u{200b}' {
+            parts.push(Part {
+                text: &text[index..index + char.len_utf8()],
+                start: position,
+                end,
+                is_whitespace: true,
+                token: None,
+            });
+        }
+        position = end;
+    }
+    parts
+}
+
+fn suggestion(id: &str, message: &str, start: Position, end: Position, replacements: Vec<String>) -> Suggestion {
+    Suggestion::new(
+        id.to_string(),
+        message.to_string(),
+        Span::from_positions(start, end),
+        replacements,
+    )
+}
+
+/// The matches of the rules which look at one sentence
+pub(crate) fn apply(sentence: &Sentence, language: Option<&str>) -> Vec<Suggestion> {
+    let config = match language.and_then(Config::of) {
+        Some(config) => config,
+        None => return Vec::new(),
+    };
+    let parts = parts(sentence);
+    let words: Vec<&Part> = parts.iter().filter(|part| !part.is_whitespace).collect();
+
+    let mut matches = Vec::new();
+    if let Some(checks_quotes) = config.comma_whitespace {
+        comma_whitespace(&parts, checks_quotes, &mut matches);
+    }
+    if config.double_punctuation {
+        double_punctuation(&words, &mut matches);
+    }
+    if config.word_repeat {
+        word_repeat(&words, language.unwrap_or(""), &mut matches);
+    }
+    if config.french_whitespace {
+        french_whitespace(&parts, &mut matches);
+    }
+    if config.whitespace_before_punctuation {
+        whitespace_before_punctuation(&parts, &mut matches);
+    }
+    if config.inverted_marks {
+        inverted_marks(&words, &mut matches);
+    }
+    multiple_whitespace(&parts, &mut matches);
+    matches
+}
+
+/// The matches of the rules which look at the whole text
+pub(crate) fn apply_to_text(sentences: &[Sentence], language: Option<&str>) -> Vec<Suggestion> {
+    let mut matches = Vec::new();
+    if let Some(config) = language.and_then(Config::of) {
+        if let Some((id, symbols)) = config.brackets {
+            unpaired_brackets(sentences, language.unwrap_or(""), id, symbols, &mut matches);
+        }
+        if config.sentence_whitespace {
+            sentence_whitespace(sentences, &mut matches);
+        }
+    }
+    matches
+}
+
+fn has_tag(token: Option<&Token>, is_wanted: impl Fn(&str) -> bool) -> bool {
+    token.map_or(false, |token| {
+        token.word().tags().iter().any(|reading| is_wanted(reading.pos().as_str()))
+    })
+}
+
+fn has_digit(text: &str) -> bool {
+    text.chars().any(|char| char.is_numeric())
+}
+
+/// `CommaWhitespaceRule`
+fn comma_whitespace(parts: &[Part], checks_quotes: bool, matches: &mut Vec<Suggestion>) {
+    static DOMAIN: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)\A(com|org|net|int|edu|gov|mil|[a-z]{2})\z".into()));
+    static FILE_EXTENSION: Lazy<Regex> = Lazy::new(|| Regex::new(r"\A([a-z]{3,4}|[A-Z]{3,4}|ai|mp[34]|MP[34])(-.+)?\z".into()));
+    let is_quote = |text: &str| matches!(text, "'" | "\"" | "’" | "”" | "“" | "«" | "»");
+    let text = |index: usize| parts.get(index).map_or("", |part| part.text);
+    let (mut previous, mut before_previous) = ("", "");
+
+    for (i, part) in parts.iter().enumerate() {
+        let after_space = i > 0 && parts[i - 1].is_whitespace;
+        let next = text(i + 1);
+        let mut found: Option<(&str, String)> = None;
+
+        if part.is_whitespace && previous == "(" {
+            found = Some(("There should be no space after this.", previous.to_string()));
+        } else if part.is_whitespace && is_quote(previous) && checks_quotes && before_previous == " " {
+            matches.push(suggestion(
+                "COMMA_PARENTHESIS_WHITESPACE",
+                "There should not be a space on both sides of a quote.",
+                parts[i - 2].start,
+                part.end,
+                vec![format!("{} ", previous), format!(" {}", previous)],
+            ));
+        } else if !part.is_whitespace
+            && previous == ","
+            && !is_quote(part.text)
+            && !matches!(part.text, "-" | ",")
+            && !has_digit(before_previous)
+            && !has_digit(part.text)
+            && before_previous != ","
+        {
+            found = Some(("Put a space after the comma.", format!(", {}", part.text)));
+        } else if after_space {
+            match part.text {
+                ")" => found = Some(("There should be no space before this.", ")".to_string())),
+                "," if next != "," => {
+                    let is_glued = parts.get(i + 1).map_or(false, |next| !next.is_whitespace);
+                    let replacement = if is_glued { ", " } else { "," };
+                    found = Some(("Put a space after the comma, but not before the comma.", replacement.to_string()));
+                }
+                "." => {
+                    let is_name = part.token.map_or(false, |token| {
+                        token.word().tags().iter().any(|reading| reading.pos().as_str().starts_with("NP"))
+                    });
+                    let is_number = next.starts_with(|char: char| char == '.' || char.is_numeric());
+                    let is_command = next == "/"
+                        && !text(i + 2).is_empty()
+                        && text(i + 2).chars().all(|char| char.is_ascii_alphabetic());
+                    if !(is_name || is_number || is_command || DOMAIN.is_match(next) || FILE_EXTENSION.is_match(next)) {
+                        found = Some(("Don't put a space before the full stop.", ".".to_string()));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some((message, replacement)) = found.filter(|_| !part.is_immunized()) {
+            matches.push(suggestion(
+                "COMMA_PARENTHESIS_WHITESPACE",
+                message,
+                parts[i - 1].start,
+                part.end,
+                vec![replacement],
+            ));
+        }
+        before_previous = previous;
+        previous = part.text;
+    }
+}
+
+/// `DoublePunctuationRule`
+fn double_punctuation(words: &[&Part], matches: &mut Vec<Suggestion>) {
+    let text = |index: Option<usize>| index.and_then(|index| words.get(index)).map_or("", |word| word.text);
+    let (mut dots, mut commas) = (0, 0);
+
+    for (i, word) in words.iter().enumerate() {
+        match word.text {
+            "." => {
+                dots += 1;
+                commas = 0;
+            }
+            "," => {
+                commas += 1;
+                dots = 0;
+            }
+            _ => {
+                dots = 0;
+                commas = 0;
+            }
+        }
+        let next = text(Some(i + 1));
+        let before_previous = text(i.checked_sub(2));
+        let replacements = if dots == 2
+            && !matches!(next, "." | "…" | "/" | "\\")
+            && !matches!(before_previous, "?" | "!" | "…" | ".")
+        {
+            dots = 0;
+            vec![".".to_string(), "…".to_string()]
+        } else if commas == 2 && next != "," {
+            commas = 0;
+            vec![",".to_string()]
+        } else {
+            continue;
+        };
+        // the character before the second one
+        let start = Position {
+            byte: words[i - 1].end.byte.max(word.start.byte - 1),
+            char: words[i - 1].end.char.max(word.start.char - 1),
+        };
+        let start = if start == word.start { words[i - 1].start } else { start };
+        matches.push(suggestion("DOUBLE_PUNCTUATION", "Double punctuation.", start, word.end, replacements));
+    }
+}
+
+/// `WordRepeatRule`
+fn word_repeat(words: &[&Part], language: &str, matches: &mut Vec<Suggestion>) {
+    const NAMES: [&str; 9] = ["Phi", "Li", "Xiao", "Duran", "Wagga", "Abdullah", "Nwe", "Pago", "Cao"];
+    let is_word = |text: &str| {
+        let is_emoji = text.chars().any(|char| char.len_utf16() > 1) && !text.chars().all(char::is_alphanumeric);
+        let is_symbol = text.chars().count() == 1 && !text.chars().all(char::is_alphabetic);
+        !is_emoji && !is_symbol && !text.chars().all(char::is_numeric)
+    };
+
+    for i in 1..words.len() {
+        let (previous, word) = (words[i - 1], words[i]);
+        let is_name = previous.text == word.text && NAMES.contains(&word.text);
+        if !previous.is_immunized()
+            && !word.is_immunized()
+            && is_word(word.text)
+            && previous.text.to_lowercase() == word.text.to_lowercase()
+            && !is_name
+            && !is_wanted_repetition(words, i, language)
+        {
+            matches.push(suggestion(
+                crate::builtins::repeat_rule_id(Some(language)),
+                "Possible typo: you repeated a word",
+                previous.start,
+                word.end,
+                vec![previous.text.to_string()],
+            ));
+        }
+    }
+}
+
+/// The exceptions of the subclasses of `WordRepeatRule`, for a word which is the same as the previous one
+fn is_wanted_repetition(words: &[&Part], i: usize, language: &str) -> bool {
+    let (previous, word) = (words[i - 1], words[i]);
+    let lowercase = word.text.to_lowercase();
+    match language {
+        "es" | "ca" => {
+            [previous, word].iter().any(|part| has_tag(part.token, |tag| tag == "_allow_repeat"))
+                || (language == "ca" && has_tag(word.token, |tag| tag == "LOC_ADV"))
+        }
+        "it" => previous.text == word.text && matches!(word.text, "così" | "passo" | "piano" | "via"),
+        "pt" => {
+            let is_after_hyphen = i >= 2 && words[i - 2].text == "-" && previous.start == words[i - 2].end;
+            let is_pronoun =
+                matches!(word.text, "mas" | "a" | "o" | "as" | "os" | "na" | "no" | "nas" | "nos" | "se");
+            // names of species like "Vulpes vulpes"; LanguageTool has a list of them
+            let is_species = previous.text != previous.text.to_lowercase()
+                && word.text == lowercase
+                && i >= 2
+                && !matches!(words[i - 2].text, "." | "!" | "?" | "…")
+                && has_tag(word.token, str::is_empty);
+            (previous.text == word.text && matches!(word.text, "blá" | "se" | "sapiens" | "tuk"))
+                || matches!(lowercase.as_str(), "já" | "logo" | "fácil")
+                || (is_after_hyphen && is_pronoun)
+                || is_species
+        }
+        _ => false,
+    }
+}
+
+/// `WhitespaceBeforePunctuationRule`
+fn whitespace_before_punctuation(parts: &[Part], matches: &mut Vec<Suggestion>) {
+    let starts_with_digit = |index: usize| {
+        parts.get(index).map_or(false, |part| part.text.starts_with(|char: char| char.is_numeric()))
+    };
+    for i in 1..parts.len() {
+        if !parts[i - 1].is_whitespace {
+            continue;
+        }
+        let message = match parts[i].text {
+            ":" if !(parts.get(i + 1).map_or(false, |next| next.is_whitespace) && starts_with_digit(i + 2)) => {
+                "Don't put a space before the colon."
+            }
+            ";" => "Don't put a space before the semicolon.",
+            "%" if i > 1 && starts_with_digit(i - 2) => "Don't put a space before the percent sign.",
+            _ => continue,
+        };
+        matches.push(suggestion(
+            "WHITESPACE_PUNCTUATION",
+            message,
+            parts[i - 1].start,
+            parts[i].end,
+            vec![parts[i].text.to_string()],
+        ));
+    }
+}
+
+/// `QuestionMarkRule` of Spanish: questions and exclamations start with "¿" and "¡"
+fn inverted_marks(words: &[&Part], matches: &mut Vec<Suggestion>) {
+    static PUNCTUATION: Lazy<Regex> = Lazy::new(|| Regex::new(r"\A[\p{P}']\z".into()));
+    let is_punctuation = |word: &Part| PUNCTUATION.is_match(word.text);
+    // marks inside a word, as in addresses, don't count
+    let last_mark = |mark: &str| {
+        (1..words.len()).rev().find(|i| {
+            let is_glued = words.get(i + 1).map_or(false, |next| next.start == words[*i].end && !is_punctuation(next));
+            words[*i].text == mark && !is_glued
+        })
+    };
+    let (mark, inverted) = match (last_mark("?"), last_mark("!")) {
+        (Some(question), None) => (question, "¿"),
+        (None, Some(exclamation)) => (exclamation, "¡"),
+        _ => return,
+    };
+    if words[..mark].iter().any(|word| word.text == inverted) {
+        return;
+    }
+
+    let has = |index: usize, tag: &str| has_tag(words[index].token, |reading| reading == tag);
+    let is_question_word =
+        |index: usize| has_tag(words[index].token, |tag| tag.starts_with("PT") || tag.starts_with("DT"));
+    let mut first = None;
+    for (i, word) in words.iter().enumerate() {
+        if first.is_none() && !is_punctuation(word) {
+            first = Some(*word);
+        }
+        if i < 2 || words[i - 1].text != "," {
+            continue;
+        }
+        // "..., ¿de qué", "..., ¿y para cuál", "..., ¿no"
+        let starts_question = i + 2 < words.len()
+            && (is_question_word(i)
+                || ((has(i, "CC") || has(i, "SPS00")) && is_question_word(i + 1))
+                || (has(i, "CC") && has(i + 1, "SPS00") && is_question_word(i + 2))
+                || (has(i, "CC") && matches!(words[i + 1].text, "no" | "sí")));
+        if starts_question || matches!(word.text, "no" | "sí" | "eh") {
+            first = Some(*word);
+        }
+    }
+    if let Some(first) = first.filter(|first| !has_tag(first.token, |tag| tag == "_english_ignore_")) {
+        matches.push(suggestion(
+            "ES_QUESTION_MARK",
+            &format!("Símbolo desparejado: Parece que falta un '{}'", inverted),
+            first.start,
+            first.end,
+            vec![format!("{}{}", inverted, first.text)],
+        ));
+    }
+}
+
+/// `MultipleWhitespaceRule`
+fn multiple_whitespace(parts: &[Part], matches: &mut Vec<Suggestion>) {
+    let is_line_break = |part: &Part| matches!(part.text, "\n" | "\r");
+    let is_invisible = |part: &Part| matches!(part.text, "\u{feff}" | "\u{2060}");
+    let is_removable = |part: &Part| {
+        part.is_whitespace && !is_line_break(part) && part.text != "\t" && !is_invisible(part)
+    };
+
+    let mut i = 0;
+    while i < parts.len() {
+        let first = i;
+        i += 1;
+        if !parts[first].is_whitespace || is_invisible(&parts[first]) {
+            continue;
+        }
+        while i < parts.len() && is_removable(&parts[i]) {
+            i += 1;
+        }
+        if i > first + 1 && !is_line_break(&parts[first]) {
+            matches.push(suggestion(
+                "WHITESPACE_RULE",
+                "Possible typo: you repeated a whitespace",
+                parts[first].start,
+                parts[i - 1].end,
+                vec![parts[first].text.to_string()],
+            ));
+        }
+    }
+}
+
+/// A part of `SentenceWhitespaceRule`: the missing space between two sentences
+fn sentence_whitespace(sentences: &[Sentence], matches: &mut Vec<Suggestion>) {
+    for pair in sentences.windows(2) {
+        let (previous, sentence) = (&pair[0], &pair[1]);
+        let is_separated =
+            previous.text().ends_with(char::is_whitespace) || sentence.text().starts_with(char::is_whitespace);
+        if let Some(word) = sentence.iter().next().filter(|_| !is_separated) {
+            matches.push(suggestion(
+                "SENTENCE_WHITESPACE",
+                "Add a space between sentences.",
+                word.span().start(),
+                word.span().end(),
+                vec![format!(" {}", word.word().as_str())],
+            ));
+        }
+    }
+}
+
+/// A bracket or quote without its counterpart so far
+struct Symbol<'t> {
+    text: &'t str,
+    is_opening: bool,
+    start: Position,
+    end: Position,
+    sentence: usize,
+}
+
+/// `GenericUnpairedBracketsRule`
+fn unpaired_brackets(
+    sentences: &[Sentence],
+    language: &str,
+    id: &str,
+    symbols: &[(&str, &str)],
+    matches: &mut Vec<Suggestion>,
+) {
+    let mut stack: Vec<Symbol> = Vec::new();
+    for (index, sentence) in sentences.iter().enumerate() {
+        let tokens = sentence.tokens();
+        for i in 0..tokens.len() {
+            if matches!(language, "es" | "ca") && is_no_symbol(tokens, i, language) {
+                continue;
+            }
+            for (opening, closing) in symbols {
+                if push_symbol(tokens, i, opening, closing, symbols, index, &mut stack) {
+                    break;
+                }
+            }
+        }
+    }
+
+    // only the symbol in the middle is wrong in ({"})
+    let is_closed_by = |opening: &str, closing: &str| symbols.contains(&(opening, closing));
+    let last = stack.last().map_or("", |symbol| symbol.text);
+    let half = stack.len() / 2;
+    let is_symmetric =
+        stack.len() > 2 && stack.len() % 2 == 1 && stack[..half].iter().all(|symbol| is_closed_by(symbol.text, last));
+    if is_symmetric {
+        stack = vec![stack.swap_remove(half)];
+    }
+
+    // a symbol after its counterpart in the list of errors removes both
+    let mut errors: Vec<&Symbol> = Vec::new();
+    let mut unpaired: Vec<(&Symbol, usize)> = Vec::new();
+    for symbol in &stack {
+        if let Some((previous, index)) = unpaired.last() {
+            if is_closed_by(previous.text, symbol.text) && errors.len() > *index {
+                errors.remove(*index);
+                unpaired.pop();
+                continue;
+            }
+        }
+        unpaired.push((symbol, errors.len()));
+        let ends_sentence = sentences[symbol.sentence].text().trim_end().ends_with(|char| ".?!".contains(char));
+        let is_reported = is_symmetric || !symbol.is_opening || ends_sentence || symbol.sentence + 1 < sentences.len();
+        if is_reported && !is_list_item(sentences, symbol) {
+            errors.push(symbol);
+        }
+    }
+
+    for symbol in errors {
+        let counterpart = symbols.iter().find_map(|(opening, closing)| {
+            if *opening == symbol.text {
+                Some(*closing)
+            } else if *closing == symbol.text {
+                Some(*opening)
+            } else {
+                None
+            }
+        });
+        // the writer moves the added symbol
+        let replacements = match counterpart.filter(|_| matches!(language, "es" | "ca")) {
+            Some(counterpart) if symbol.is_opening => vec![format!("{}{}", symbol.text, counterpart), String::new()],
+            Some(counterpart) => vec![format!("{}{}", counterpart, symbol.text), String::new()],
+            None => Vec::new(),
+        };
+        let message = format!("Unpaired symbol: '{}' seems to be missing", counterpart.unwrap_or(""));
+        matches.push(suggestion(id, &message, symbol.start, symbol.end, replacements));
+    }
+}
+
+/// Whether this is the bracket of "a)" at the start of a line
+fn is_list_item(sentences: &[Sentence], symbol: &Symbol) -> bool {
+    let sentence = &sentences[symbol.sentence];
+    let before = &sentence.text()[..symbol.start.byte - sentence.span().start().byte];
+    let mut chars = before.chars().rev();
+    let is_letter = chars.next().map_or(false, |char| char.is_ascii_alphabetic());
+    let is_line_start = match chars.next() {
+        Some(char) => char == '\n',
+        None => symbol.sentence == 0 || sentences[symbol.sentence - 1].text().ends_with('\n'),
+    };
+    symbol.text == ")" && is_letter && is_line_start
+}
+
+/// The exceptions of `SpanishUnpairedBracketsRule` and `CatalanUnpairedBracketsRule`
+fn is_no_symbol(tokens: &[Token], i: usize, language: &str) -> bool {
+    static NUMBER: Lazy<Regex> = Lazy::new(|| Regex::new(r"\A(\d[\d., ]+\d|\d{1,2})\z".into()));
+    let text = |index: usize| tokens[index].word().as_str();
+    let word = text(i);
+    if language == "ca" && has_tag(Some(&tokens[i]), |tag| tag.starts_with("NP") || tag.starts_with("allow_saxon_genitive")) {
+        return true;
+    }
+    if matches!(word, "’" | "'") {
+        let is_apostrophe =
+            |tag: &str| tag.starts_with('N') || tag.starts_with('A') || (language == "es" && tag == "_allow_apostrophe");
+        if has_tag(Some(&tokens[i]), is_apostrophe) {
+            return true;
+        }
+        if language == "es" && i + 1 < tokens.len() && text(i + 1).eq_ignore_ascii_case("s") {
+            return true;
+        }
+    }
+    let has_degrees = |distance: usize| i >= distance && text(i - distance).contains(|char| matches!(char, 'º' | '°'));
+    if matches!(word, "\"" | "'") && i > 0 && NUMBER.is_match(text(i - 1)) && !tokens[i].has_space_before() {
+        return has_degrees(2) || has_degrees(4);
+    }
+    if word == ")" && i > 0 {
+        let is_open = (0..i).rev().map(text).find(|word| matches!(*word, "(" | ")")) == Some("(");
+        let before = text(i - 1);
+        let is_item = before.bytes().all(|byte| byte.is_ascii_digit())
+            || (before.chars().count() == 1 && before.chars().all(|char| char.is_ascii_alphabetic()));
+        return !is_open && is_item;
+    }
+    word == "»" && i == 0
+}
+
+/// Whether the word was used as this symbol
+fn push_symbol<'t>(
+    tokens: &'t [Token<'t>],
+    i: usize,
+    opening: &str,
+    closing: &str,
+    symbols: &[(&str, &str)],
+    sentence: usize,
+    stack: &mut Vec<Symbol<'t>>,
+) -> bool {
+    static NUMERALS: Lazy<Regex> = Lazy::new(|| {
+        let numerals = r"(?i)\A(?:\d{1,2}?[a-z']*|M*(D?C{0,3}|C[DM])(L?X{0,3}|X[LC])(V?I{0,3}|I[VX]))\z";
+        Regex::new(numerals.into())
+    });
+    let is_punctuation = |text: &str| {
+        let mut chars = text.chars();
+        let is_symbol = chars.next().map_or(false, |char| char.is_ascii_punctuation() || matches!(char, '…' | '–' | '—'));
+        is_symbol && chars.next().is_none()
+    };
+    let is_elided = |text: &str| text.len() == 2 && text.ends_with('\'') && text.starts_with(|char| "ldmnstLDMNST".contains(char));
+    let text = |index: usize| tokens[index].word().as_str();
+
+    let word = text(i);
+    if word != opening && word != closing {
+        return false;
+    }
+
+    let is_smiley = matches!(word, "(" | ")")
+        && ((i >= 2 && matches!(text(i - 2), ":" | ";") && text(i - 1) == "-")
+            || (i >= 1 && matches!(text(i - 1), ":" | ";") && !tokens[i].has_space_before()));
+    let is_url = i >= 1 && text(i - 1).starts_with("http") && text(i - 1).contains("://") && text(i - 1).contains('(');
+    if is_smiley || is_url {
+        return false;
+    }
+
+    let is_same = opening == closing;
+    let can_open = !is_same
+        || i == 0
+        || tokens[i].has_space_before()
+        || (is_punctuation(text(i - 1)) && !matches!(text(i - 1), "." | "…"))
+        || is_elided(text(i - 1))
+        || symbols.iter().any(|(opening, _)| *opening == text(i - 1));
+    let can_close = !is_same
+        || i + 1 == tokens.len()
+        || tokens[i + 1].has_space_before()
+        || is_punctuation(text(i + 1))
+        || symbols.iter().any(|(_, closing)| *closing == text(i + 1))
+        || (i >= 1 && text(i - 1).ends_with('-'))
+        || text(i + 1).starts_with('-')
+        || text(i + 1) == "s";
+
+    let symbol = |is_opening: bool| Symbol {
+        text: word,
+        is_opening,
+        start: tokens[i].span().start(),
+        end: tokens[i].span().end(),
+        sentence,
+    };
+    if can_open && word == opening {
+        stack.push(symbol(true));
+        return true;
+    }
+    if !can_close || word != closing {
+        return false;
+    }
+
+    // enumerations like "a)" and "1.)"
+    if closing == ")" && stack.last().map_or(true, |last| last.text != "(") {
+        let is_numeral = |index: usize| NUMERALS.is_match(text(index));
+        let after_dot = i >= 2
+            && text(i - 1) == "."
+            && (i == 2 || tokens[i - 2].has_space_before())
+            && is_numeral(i - 2);
+        if after_dot || (i >= 1 && is_numeral(i - 1)) {
+            return false;
+        }
+    }
+    match stack.last() {
+        Some(last) if last.text == opening => {
+            stack.pop();
+        }
+        _ => stack.push(symbol(false)),
+    }
+    true
+}
+
+/// `QuestionWhitespaceRule` of French
+fn french_whitespace(parts: &[Part], matches: &mut Vec<Suggestion>) {
+    const NARROW_SPACE: char = '\u{202f}';
+    const SPACE: char = '\u{a0}';
+    static URL_SCHEME: Lazy<Regex> = Lazy::new(|| {
+        let schemes = r"\A(file|s?ftp|finger|git|gopher|hdl|https?|shttp|imap|mailto|mms|nntp|s?news(post|reply)?|prospero|rsync|rtspu|sips?|svn|svn\+ssh|telnet|wais)\z";
+        Regex::new(schemes.into())
+    });
+    let exceptions = french_whitespace_exceptions(parts);
+    let text = |index: Option<usize>| index.and_then(|index| parts.get(index)).map_or("", |part| part.text);
+
+    for (i, part) in parts.iter().enumerate() {
+        let previous = text(i.checked_sub(1));
+        let before_previous = text(i.checked_sub(2));
+        if part.is_immunized() || exceptions[i] || matches!(previous, "(" | "[") {
+            continue;
+        }
+        let mut found = None;
+        if i > 0 && !parts[i - 1].is_whitespace {
+            let (space, message) = match part.text {
+                "?" if previous != "!" => (NARROW_SPACE, "Le point d'interrogation est précédé d'une espace fine insécable."),
+                "!" if previous != "?" => (NARROW_SPACE, "Le point d'exclamation est précédé d'une espace fine insécable."),
+                ";" => (NARROW_SPACE, "Le point-virgule est précédé d'une espace fine insécable."),
+                ":" if !URL_SCHEME.is_match(previous) => (SPACE, "Les deux-points sont précédés d'une espace insécable."),
+                "»" => (SPACE, "Le guillemet fermant est précédé d'une espace insécable."),
+                _ => (SPACE, ""),
+            };
+            if part.text == "»" && before_previous == "«" {
+                let replacement = format!("«{}{}{}»", SPACE, previous, SPACE);
+                found = Some((i - 2, "Les guillemets sont toujours accompagnés d'une espace insécable.", replacement));
+            } else if !message.is_empty() {
+                found = Some((i - 1, message, format!("{}{}{}", previous, space, part.text)));
+            }
+        }
+        if previous == "«" && !part.is_whitespace && text(Some(i + 1)) != "»" {
+            let message = "Le guillemet ouvrant est suivi d'une espace insécable.";
+            found = Some((i - 1, message, format!("«{}{}", SPACE, part.text)));
+        }
+        if let Some((first, message, replacement)) = found {
+            matches.push(suggestion("FRENCH_WHITESPACE", message, parts[first].start, part.end, vec![replacement]));
+        }
+    }
+}
+
+/// The parts in smileys, times and the like, `ANTI_PATTERNS` of the rule
+fn french_whitespace_exceptions(parts: &[Part]) -> Vec<bool> {
+    type Pattern = Vec<(fn(&str) -> bool, bool)>;
+    let is_eyes: fn(&str) -> bool = |text| matches!(text, ":" | ";");
+    let is_mouth: fn(&str) -> bool = |text| matches!(text, "(" | ")" | "D" | "d");
+    let is_minutes: fn(&str) -> bool = |text| (1..=2).contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_digit());
+    let is_time: fn(&str) -> bool = |text| text.ends_with(|char: char| char.is_ascii_digit());
+    let is_mark: fn(&str) -> bool = |text| matches!(text, "?" | "!");
+    let is_address: fn(&str) -> bool = |text| text.len() == 2 && text.bytes().all(|byte| byte.is_ascii_alphanumeric());
+    let is_colon: fn(&str) -> bool = |text| text == ":";
+    let is_semicolon: fn(&str) -> bool = |text| text == ";";
+    let is_any: fn(&str) -> bool = |_| true;
+    // what the words are and whether they must follow without a space
+    let patterns: Vec<Pattern> = vec![
+        vec![(is_eyes, false), (|text| text == "-", true), (is_mouth, true)],
+        vec![(is_eyes, false), (is_mouth, true)],
+        vec![(is_time, false), (is_colon, false), (is_minutes, false)],
+        vec![(is_mark, false), (is_mark, false)],
+        vec![(is_address, false), (is_colon, false), (is_address, false), (is_colon, false), (is_address, false)],
+        vec![(is_semicolon, false), (is_any, true), (is_semicolon, true)],
+        vec![(is_any, true), (is_semicolon, true), (is_any, true)],
+    ];
+
+    let words: Vec<usize> = (0..parts.len()).filter(|i| !parts[*i].is_whitespace).collect();
+    let has_space_before = |index: usize| index > 0 && parts[index - 1].is_whitespace;
+    let mut exceptions = vec![false; parts.len()];
+    for first in 0..words.len() {
+        for pattern in &patterns {
+            let matched = words.get(first..first + pattern.len()).filter(|matched| {
+                matched.iter().zip(pattern).all(|(index, (is_match, is_glued))| {
+                    is_match(parts[*index].text) && !(*is_glued && has_space_before(*index))
+                })
+            });
+            for index in matched.unwrap_or(&[]) {
+                exceptions[*index] = true;
+            }
+        }
+    }
+    exceptions
+}

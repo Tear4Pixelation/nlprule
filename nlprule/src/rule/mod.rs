@@ -24,7 +24,9 @@ pub(crate) mod index;
 pub(crate) mod post_filter;
 pub(crate) mod priorities;
 pub mod regex_rule;
+pub(crate) mod replace;
 pub mod synthesizer;
+pub(crate) mod text;
 
 use engine::Engine;
 
@@ -129,30 +131,7 @@ pub struct DisambiguationRule {
 }
 
 #[derive(Default)]
-pub(crate) struct Changes(Vec<Vec<HashSet<Span>>>);
-
-// This is only used in tests at the moment.
-// Could maybe be made generic.
-impl Changes {
-    fn lshift(self, position: Position) -> Self {
-        Changes(
-            self.0
-                .into_iter()
-                .map(|spans| {
-                    spans
-                        .into_iter()
-                        .map(|group_spans| {
-                            group_spans
-                                .into_iter()
-                                .map(|span| span.lshift(position))
-                                .collect()
-                        })
-                        .collect()
-                })
-                .collect(),
-        )
-    }
-}
+pub(crate) struct Changes(Vec<disambiguation::Change>);
 
 impl Changes {
     pub fn is_empty(&self) -> bool {
@@ -171,7 +150,7 @@ impl DisambiguationRule {
             return Changes::default();
         }
 
-        let mut all_spans = Vec::new();
+        let mut changes = Vec::new();
 
         for graph in self.engine.get_matches(sentence, self.start, self.end) {
             if let Some(unification) = &self.unification {
@@ -186,41 +165,85 @@ impl DisambiguationRule {
                 }
             }
 
-            let mut spans = Vec::new();
-
-            for group_idx in GraphId::range(&self.start, &self.end) {
-                let group = graph.by_id(group_idx);
-
-                let group_spans: HashSet<_> =
-                    group.tokens(sentence).map(|x| x.span().clone()).collect();
-
-                spans.push(group_spans);
-            }
-
-            all_spans.push(spans);
+            changes.push(self.changed_words(&graph, sentence));
         }
 
-        Changes(all_spans)
+        Changes(changes)
+    }
+
+    /// The words an action changes, a port of the start of `executeAction` in LanguageTool's
+    /// `DisambiguationPatternRuleReplacer`.
+    fn changed_words(&self, graph: &MatchGraph, sentence: &MatchSentence) -> disambiguation::Change {
+        // word 0 is the start of the sentence
+        let words = |id: GraphId| -> Vec<usize> {
+            let span = graph.by_id(id).span.char().clone();
+            sentence
+                .iter()
+                .enumerate()
+                .filter(|(_, token)| {
+                    let token = token.span().char();
+                    token.end > token.start && token.start >= span.start && token.end <= span.end
+                })
+                .map(|(i, _)| i)
+                .collect()
+        };
+        let (elements, is_required): (usize, Box<dyn Fn(usize) -> bool>) = match &self.engine {
+            Engine::Token(engine) => {
+                let composition = &engine.composition;
+                (
+                    composition.id_to_idx.0.len() - 1,
+                    Box::new(move |id| composition.parts[composition.id_to_idx.0[id] - 1].quantifier.min > 0),
+                )
+            }
+            Engine::Text(..) => (self.end.0, Box::new(|_| true)),
+        };
+        let groups: Vec<_> = (0..=elements).map(|id| words(GraphId(id))).collect();
+        // only the start of the sentence matches without a word
+        let is_matched = |id: usize| !groups[id].is_empty() || is_required(id);
+        let last_word = |ids: std::ops::RangeInclusive<usize>| {
+            ids.rev().find(|id| is_matched(*id)).map_or(0, |id| groups[id].last().copied().unwrap_or(0))
+        };
+
+        let first_element = self.start.0.max(1);
+        let before = first_element - 1;
+        let after = elements.saturating_sub(self.end.0);
+        let first = if before > 0 {
+            last_word(1..=first_element)
+        } else {
+            (1..=elements).find(|id| is_matched(*id)).map_or(0, |id| groups[id].first().copied().unwrap_or(0))
+        };
+        let last = last_word(1..=self.end.0.min(elements));
+
+        let matched = (1..=elements).filter(|id| is_matched(*id)).count();
+        let before = if before > 0 {
+            (1..=first_element).filter(|id| is_matched(*id)).count() as isize - 1
+        } else {
+            0
+        };
+        let after = if after > 0 {
+            let missing = (before.max(0) as usize + 1..=elements).filter(|id| !is_matched(*id)).count();
+            after as isize - missing as isize
+        } else {
+            0
+        };
+        let count = matched.max((last + 1).saturating_sub(first)) as isize - before - after;
+
+        disambiguation::Change {
+            first: first.checked_sub(1),
+            count: count.max(0) as usize,
+            groups: groups[first_element..=self.end.0.min(elements)]
+                .iter()
+                .map(|group| group.iter().map(|i| i - 1).collect())
+                .collect(),
+        }
     }
 
     pub(crate) fn change<'t>(&'t self, sentence: &mut IncompleteSentence<'t>, changes: Changes) {
         log::info!("applying {}", self.id);
 
-        for spans in changes.0 {
-            let mut groups = Vec::new();
-            let mut refs = sentence.iter_mut().collect::<Vec<_>>();
-
-            for group_spans in spans {
-                let mut group = Vec::new();
-
-                while let Some(i) = refs.iter().position(|x| group_spans.contains(&x.span())) {
-                    group.push(refs.remove(i));
-                }
-
-                groups.push(group);
-            }
-
-            self.disambiguations.apply(groups);
+        let mut tokens = sentence.iter_mut().collect::<Vec<_>>();
+        for change in &changes.0 {
+            self.disambiguations.apply(&mut tokens, change);
         }
     }
 
@@ -268,9 +291,7 @@ impl DisambiguationRule {
             let shift_delta = Position { byte: 1, char: 1 };
             let sentence_before_complete =
                 sentence_before.clone().rshift(shift_delta).into_sentence();
-            let changes = self
-                .apply(&MatchSentence::new(&sentence_before_complete))
-                .lshift(shift_delta);
+            let changes = self.apply(&MatchSentence::new(&sentence_before_complete));
 
             let mut sentence_after = sentence_before.clone();
 
@@ -530,6 +551,8 @@ impl<'a, 't> Iterator for Suggestions<'a, 't> {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Rule {
     pub(crate) id: Index,
+    /// Index in [Rules::variants](crate::Rules::variants) if the rule is only for one variant of the language.
+    pub(crate) variant: Option<u8>,
     pub(crate) engine: Engine,
     pub(crate) examples: Vec<Example>,
     pub(crate) suggesters: Vec<grammar::Synthesizer>,
