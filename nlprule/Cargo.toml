@@ -122,6 +122,10 @@ name = "check_server"
 required-features = ["bin"]
 
 [[bin]]
+name = "distill_chunker"
+required-features = ["compile", "bin"]
+
+[[bin]]
 name = "sizes"
 required-features = ["bin"]
 

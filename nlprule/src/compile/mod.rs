@@ -17,12 +17,14 @@ use crate::{
         chunk::Chunker, multiword::MultiwordTagger, sentences::SentenceSplitter, tag::Tagger, Tokenizer,
     },
     types::DefaultHasher,
+    utils::codec,
 };
 use log::info;
 
 use self::parse_structure::{BuildInfo, RegexCache};
 use thiserror::Error;
 
+pub mod distill;
 mod drop_audit;
 mod impls;
 
@@ -30,6 +32,20 @@ mod impls;
 mod parse_structure;
 mod structure;
 mod utils;
+
+/// Reads the models of OpenNLP (.json) or a chunker written by [write_chunker].
+pub fn read_chunker(path: &Path) -> Result<Chunker, Error> {
+    let reader = BufReader::new(File::open(path)?);
+    if path.extension().map_or(false, |extension| extension == "json") {
+        Ok(Chunker::from_json(reader)?)
+    } else {
+        Ok(codec::read(reader)?)
+    }
+}
+
+pub fn write_chunker(chunker: &Chunker, path: &Path) -> Result<(), Error> {
+    Ok(codec::write(BufWriter::new(File::create(path)?), chunker)?)
+}
 
 struct BuildFilePaths {
     lang_code_path: PathBuf,
@@ -215,11 +231,13 @@ pub fn compile(
     }
 
     build_info.set_synthesizer(Some(Arc::new(synthesizer)));
-    let chunker = if paths.chunker_path.exists() {
+    let small_chunker_path = paths.chunker_path.with_extension("bin");
+    let chunker = if small_chunker_path.exists() {
+        info!("{} exists. Using it as the chunker.", small_chunker_path.display());
+        Some(read_chunker(&small_chunker_path)?)
+    } else if paths.chunker_path.exists() {
         info!("{} exists. Building chunker.", paths.chunker_path.display());
-        let reader = BufReader::new(File::open(paths.chunker_path)?);
-        let chunker = Chunker::from_json(reader)?;
-        Some(chunker)
+        Some(read_chunker(&paths.chunker_path)?)
     } else {
         None
     };
@@ -252,6 +270,15 @@ pub fn compile(
         rules.read_exceptions(&paths.java_rules_path, &mut build_info);
         let word_lists = paths.java_rules_path.with_file_name("java_lists.txt");
         rules.read_word_lists(&fs::read_to_string(word_lists)?);
+    }
+    let tables_path = paths.java_rules_path.with_file_name("java_tables.txt");
+    if tables_path.exists() {
+        rules.read_tables(&fs::read_to_string(tables_path)?);
+        if lang_code.trim() != "de" {
+            rules.read_exceptions(&paths.java_rules_path, &mut build_info);
+            let tables = &rules.tables;
+            rules.exceptions.retain(|id, _| tables.iter().any(|table| table.id() == id));
+        }
     }
     if !keep_examples {
         rules.remove_examples();
@@ -362,7 +389,8 @@ fn build_filter_data(
     // English contractions (ContractionSpellingRule, an older
     // AbstractSimpleReplaceRule without sub-rule ids, case-sensitive)
     let contractions_path = paths.simple_replace_path.parent().unwrap().join("contractions.txt");
-    if lang_code.trim() == "en" && contractions_path.exists() {
+    let has_tables = paths.java_rules_path.with_file_name("java_tables.txt").exists();
+    if lang_code.trim() == "en" && contractions_path.exists() && !has_tables {
         let text = fs::read_to_string(&contractions_path).unwrap_or_default();
         let mut table = crate::rule::filter_data::SimpleReplaceTable {
             prefix: "EN_CONTRACTION_SPELLING".to_string(),
@@ -396,7 +424,7 @@ fn build_filter_data(
     // SimpleReplaceRule phrase table (nl: rules/nl/replace.txt, 66k lines -
     // too large to compile as per-entry grammar rules, loaded as a lookup
     // table like LT's dictionary-backed rule)
-    if paths.simple_replace_path.exists() {
+    if paths.simple_replace_path.exists() && !has_tables {
         let text = fs::read_to_string(&paths.simple_replace_path).unwrap_or_default();
         let mut table = crate::rule::filter_data::SimpleReplaceTable {
             prefix: format!("{}_SIMPLE_REPLACE", lang_code.trim().to_uppercase()),

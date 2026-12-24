@@ -32,12 +32,17 @@ pub(crate) struct Table {
 
 const KEY_BITS: u32 = 28;
 
-fn key(hash: u64) -> u32 {
+pub(crate) fn key(hash: u64) -> u32 {
     (hash >> (64 - KEY_BITS)) as u32
 }
 
 impl Table {
-    fn find(&self, hash: u64) -> Option<std::ops::Range<usize>> {
+    /// The outcomes of a text.
+    pub(crate) fn get(&self, hash: u64) -> Option<&[u8]> {
+        Some(&self.outcomes[self.find(hash)?])
+    }
+
+    pub(crate) fn find(&self, hash: u64) -> Option<std::ops::Range<usize>> {
         let index = self.keys.binary_search(&key(hash)).ok()?;
         Some(self.starts[index] as usize..self.starts[index + 1] as usize)
     }
@@ -110,6 +115,8 @@ pub(crate) struct Model {
     /// a weight for each outcome of `features`, see [Model::weight]
     pub(crate) weights: ByteBuf,
     pub(crate) scale: f32,
+    /// whether the probabilities are those among the valid outcomes, or among all like in OpenNLP
+    pub(crate) only_valid: bool,
 }
 
 impl Model {
@@ -119,15 +126,23 @@ impl Model {
         root * root.abs() * self.scale
     }
 
+    /// Creates a model from features with the weights of their outcomes.
     #[allow(dead_code)] // used in compile module
-    pub(crate) fn quantize(weights: &[f32]) -> (ByteBuf, f32) {
+    pub(crate) fn new(outcome_labels: Vec<String>, features: Vec<(u64, Vec<(u8, f32)>)>, only_valid: bool) -> Model {
+        let entries: Vec<_> = features
+            .iter()
+            .map(|(feature, weights)| (*feature, weights.iter().map(|(outcome, _)| *outcome).collect()))
+            .collect();
+        let (table, order) = Table::new(&entries);
+        let weights: Vec<f32> =
+            order.iter().flat_map(|index| features[*index].1.iter().map(|(_, weight)| *weight)).collect();
         let largest = weights.iter().fold(0f32, |largest, weight| largest.max(weight.abs()));
         let scale = largest / (127. * 127.);
         let bytes: Vec<u8> = weights
             .iter()
             .map(|weight| ((weight.abs() / scale).sqrt().round() * weight.signum()) as i8 as u8)
             .collect();
-        (bytes.into(), scale)
+        Model { outcome_labels, features: table, weights: bytes.into(), scale, only_valid }
     }
 
     fn add(&self, features: &[u64], sums: &mut [f32]) {
@@ -139,7 +154,7 @@ impl Model {
     }
 
     /// The logarithms of the probabilities of the outcomes.
-    fn normalize(sums: &mut [f32]) {
+    pub(crate) fn normalize(sums: &mut [f32]) {
         let largest = sums.iter().cloned().fold(f32::MIN, f32::max);
         let total: f32 = sums.iter().map(|sum| (sum - largest).exp()).sum();
         let logarithm = largest + total.ln();
@@ -174,23 +189,27 @@ impl Model {
                 if !known.iter().any(|(other, _)| *other == history) {
                     let mut sums = base.clone();
                     self.add(&history_features(i, label(history.0), label(history.1)), &mut sums);
-                    Self::normalize(&mut sums);
+                    if !self.only_valid {
+                        Self::normalize(&mut sums);
+                    }
+                    for (outcome, sum) in sums.iter_mut().enumerate() {
+                        if !is_valid(i, label(history.0), outcome as u8) {
+                            *sum = f32::NEG_INFINITY;
+                        }
+                    }
+                    if self.only_valid {
+                        Self::normalize(&mut sums);
+                    }
                     known.push((history, sums));
                 }
                 let probabilities = &known.iter().find(|(other, _)| *other == history).unwrap().1;
-                let mut sorted = probabilities.clone();
-                sorted.sort_by(|first, second| second.partial_cmp(first).unwrap());
-                let minimum = sorted[beam_size.min(sorted.len()) - 1];
-
-                let valid = |outcome: &usize| is_valid(i, label(history.0), *outcome as u8);
-                let candidate = |outcome: usize| (index, outcome as u8, score + probabilities[outcome]);
-                let outcomes = 0..probabilities.len();
                 candidates.extend(
-                    outcomes.clone().filter(|outcome| probabilities[*outcome] >= minimum).filter(valid).map(candidate),
+                    probabilities
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, probability)| probability.is_finite())
+                        .map(|(outcome, probability)| (index, outcome as u8, score + probability)),
                 );
-                if candidates.is_empty() {
-                    candidates.extend(outcomes.filter(valid).map(candidate));
-                }
             }
             candidates.sort_by(|first, second| second.2.partial_cmp(&first.2).unwrap());
             candidates.truncate(beam_size);
@@ -240,7 +259,7 @@ impl MaxentTokenizer {
     }
 
     /// The features which tell whether to split `word` at the byte `position`.
-    fn features(word: &str, position: usize) -> Vec<u64> {
+    pub(crate) fn features(word: &str, position: usize) -> Vec<u64> {
         let (prefix, suffix) = word.split_at(position);
         let mut before = prefix.char_indices().rev();
         let mut after = suffix.char_indices();
@@ -271,7 +290,7 @@ impl MaxentTokenizer {
         features
     }
 
-    fn tokenize<'t>(&self, text: &'t str) -> Vec<&'t str> {
+    pub(crate) fn tokenize<'t>(&self, text: &'t str) -> Vec<&'t str> {
         let mut tokens = Vec::new();
         for word in text.split_whitespace() {
             if word.chars().all(|char| char.is_ascii_alphanumeric()) {
@@ -304,7 +323,7 @@ pub(crate) struct MaxentPosTagger {
 }
 
 impl MaxentPosTagger {
-    fn features(tokens: &[&str], i: usize) -> Vec<u64> {
+    pub(crate) fn features(tokens: &[&str], i: usize) -> Vec<u64> {
         let token = tokens[i];
         let mut features = vec![hash(&["default"]), hash(&["w=", token])];
 
@@ -341,21 +360,25 @@ impl MaxentPosTagger {
         features
     }
 
+    pub(crate) fn history_features(previous: Option<&str>, before_previous: Option<&str>) -> Vec<u64> {
+        match (previous, before_previous) {
+            (Some(previous), Some(before)) => vec![hash(&["t=", previous]), hash(&["t2=", before, ",", previous])],
+            (Some(previous), None) => vec![hash(&["t=", previous])],
+            _ => Vec::new(),
+        }
+    }
+
     /// The indices of the tags in the labels of the model.
-    fn tag(&self, tokens: &[&str]) -> Vec<u8> {
+    pub(crate) fn tag(&self, tokens: &[&str]) -> Vec<u8> {
         let allowed: Vec<Option<&[u8]>> = tokens
             .iter()
-            .map(|token| Some(&self.dictionary.outcomes[self.dictionary.find(hash(&[token]))?]))
+            .map(|token| self.dictionary.get(hash(&[token])))
             .collect();
         self.model.best_sequence(
             tokens.len(),
             3,
             |i| Self::features(tokens, i),
-            |_, previous, before| match (previous, before) {
-                (Some(previous), Some(before)) => vec![hash(&["t=", previous]), hash(&["t2=", before, ",", previous])],
-                (Some(previous), None) => vec![hash(&["t=", previous])],
-                _ => Vec::new(),
-            },
+            |_, previous, before_previous| Self::history_features(previous, before_previous),
             |i, _, tag| allowed[i].map_or(true, |tags| tags.contains(&tag)),
         )
     }
@@ -381,7 +404,7 @@ impl MaxentChunker {
         )
     }
 
-    fn features(input: &[(&str, &str)], i: usize) -> Vec<u64> {
+    pub(crate) fn features(input: &[(&str, &str)], i: usize) -> Vec<u64> {
         let (words, tags) = Self::surroundings(input, i);
         let [w_2, w_1, w0, w1, w2] = &words;
         let [t_2, t_1, t0, t1, t2] = &tags;
@@ -408,7 +431,7 @@ impl MaxentChunker {
         ]
     }
 
-    fn history_features(
+    pub(crate) fn history_features(
         input: &[(&str, &str)],
         i: usize,
         previous: Option<&str>,
@@ -446,17 +469,22 @@ impl MaxentChunker {
         ]
     }
 
-    fn chunk(&self, input: &[(&str, &str)]) -> Vec<&str> {
+    /// A phrase can only be continued after one of its words.
+    pub(crate) fn is_valid(previous: Option<&str>, chunk: &str) -> bool {
+        match chunk.strip_prefix("I-") {
+            Some(phrase) => previous.map_or(false, |previous| previous.get(2..) == Some(phrase)),
+            None => true,
+        }
+    }
+
+    pub(crate) fn chunk(&self, input: &[(&str, &str)]) -> Vec<&str> {
         let labels = &self.model.outcome_labels;
         let chunks = self.model.best_sequence(
             input.len(),
             10,
             |i| Self::features(input, i),
             |i, previous, before_previous| Self::history_features(input, i, previous, before_previous),
-            |_, previous, chunk| match labels[chunk as usize].strip_prefix("I-") {
-                Some(phrase) => previous.map_or(false, |previous| previous.get(2..) == Some(phrase)),
-                None => true,
-            },
+            |_, previous, chunk| Self::is_valid(previous, &labels[chunk as usize]),
         );
         chunks.into_iter().map(|chunk| labels[chunk as usize].as_str()).collect()
     }

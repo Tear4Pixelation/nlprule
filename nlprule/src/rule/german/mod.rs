@@ -6,6 +6,7 @@
 mod agreement;
 mod case;
 mod chunker;
+mod dash;
 mod subject_verb_agreement;
 mod verb_agreement;
 
@@ -35,6 +36,7 @@ pub(crate) fn apply(sentence: &Sentence, resources: Resources) -> Vec<Suggestion
     suggestions.extend(verb_agreement::apply(sentence, &words, resources));
     suggestions.extend(subject_verb_agreement::apply(sentence, &words, resources));
     suggestions.extend(case::apply(sentence, &words, resources));
+    suggestions.extend(dash::apply(&words));
     suggestions
 }
 
@@ -138,7 +140,7 @@ fn read_words(sentence: &Sentence) -> Vec<Word> {
 
 /// Finds out which words a rule must ignore. The many exceptions are only checked if a rule wants to report
 /// something, which is rare.
-struct Immunization<'a, 's> {
+pub(crate) struct Immunization<'a, 's> {
     sentence: &'a Sentence<'s>,
     exceptions: &'a [Shared<AntiPattern>],
     immunized: OnceCell<Vec<bool>>,
@@ -146,14 +148,18 @@ struct Immunization<'a, 's> {
 
 impl<'a, 's> Immunization<'a, 's> {
     fn new(sentence: &'a Sentence<'s>, resources: Resources<'a>, rule: &str) -> Self {
+        Self::with_exceptions(sentence, resources.exceptions, rule)
+    }
+
+    pub fn with_exceptions(sentence: &'a Sentence<'s>, exceptions: &'a Exceptions, rule: &str) -> Self {
         Immunization {
             sentence,
-            exceptions: resources.exceptions.get(rule).map_or(&[], |list| list),
+            exceptions: exceptions.get(rule).map_or(&[], |list| list),
             immunized: OnceCell::new(),
         }
     }
 
-    fn contains(&self, index: usize) -> bool {
+    pub fn contains(&self, index: usize) -> bool {
         self.immunized.get_or_init(|| self.calculate())[index]
     }
 

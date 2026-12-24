@@ -17,6 +17,8 @@ pub(crate) struct TextRuleContext {
     pub prev_last_token: Option<String>,
     /// The previous sentence looked like a numbered list item ("1. foo").
     pub prev_numbered_list: bool,
+    /// Matches of the rules which need the whole text, for all sentences.
+    pub text_suggestions: std::rc::Rc<Vec<Suggestion>>,
 }
 
 impl Default for TextRuleContext {
@@ -25,6 +27,7 @@ impl Default for TextRuleContext {
             is_only_sentence: false,
             prev_last_token: None,
             prev_numbered_list: false,
+            text_suggestions: Default::default(),
         }
     }
 }
@@ -637,8 +640,8 @@ fn spelling_ignored(word: &str, config: &SpellingRuleConfig) -> bool {
     false
 }
 
-/// Whether each part of a German word with hyphens is known.
-fn german_parts_known(word: &str, speller: &crate::rule::filter_data::SpellerDict) -> bool {
+/// Whether each part of a word with hyphens is known.
+pub(crate) fn parts_known(word: &str, speller: &crate::rule::filter_data::SpellerDict) -> bool {
     let parts: Vec<&str> = word.split('-').collect();
     // the first letter of any part can be in uppercase: "In-den-Tag-hinein-Leben"
     parts.len() > 1
@@ -819,7 +822,7 @@ pub(crate) fn morfologik_spelling(
         // left-longest split with >=2 known parts of >=3 chars each.
         if config.id == "GERMAN_SPELLER_RULE"
             && !prohibited
-            && (german_parts_known(word, speller) || idx == 0 && speller.is_known(&word.to_lowercase()))
+            && (parts_known(word, speller) || idx == 0 && speller.is_known(&word.to_lowercase()))
         {
             continue;
         }
