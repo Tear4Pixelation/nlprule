@@ -110,6 +110,35 @@ impl Regex {
     }
 }
 
+/// Inserts the groups of a match into a replacement, in which they are written as `$1` or `\1`. Like in Java, a number
+/// has only as many digits as there are groups, so with one group `$12` is the first group and a "2".
+fn expand_groups<'t>(replacement: &str, group_count: usize, group: impl Fn(usize) -> &'t str) -> String {
+    let mut out = String::with_capacity(replacement.len());
+    let mut chars = replacement.chars().peekable();
+    while let Some(char) = chars.next() {
+        let first_digit = chars.peek().and_then(|next| next.to_digit(10));
+        let mut number = match first_digit {
+            Some(digit) if matches!(char, '$' | '\\') => digit as usize,
+            _ => {
+                out.push(char);
+                continue;
+            }
+        };
+        chars.next();
+        while let Some(digit) = chars.peek().and_then(|next| next.to_digit(10)) {
+            if number * 10 + digit as usize >= group_count {
+                break;
+            }
+            number = number * 10 + digit as usize;
+            chars.next();
+        }
+        if number < group_count {
+            out.push_str(group(number));
+        }
+    }
+    out
+}
+
 #[cfg(feature = "regex-fancy")]
 mod regex_impl_fancy {
     pub use fancy_regex::{Captures, Match};
@@ -194,15 +223,9 @@ mod regex_impl_fancy {
 
                 out.push(text[index..mat.start()].to_string());
 
-                let mut replacement = replacement.to_string();
-                for i in 1..captures.len() {
-                    replacement = replacement.replace(
-                        &format!("${}", i),
-                        captures.get(i).map_or("", |x| x.as_str()),
-                    );
-                }
-
-                out.push(replacement);
+                out.push(super::expand_groups(replacement, captures.len(), |i| {
+                    captures.get(i).map_or("", |group| group.as_str())
+                }));
                 index = mat.end();
             }
 
@@ -354,13 +377,7 @@ mod regex_impl_onig {
 
         pub fn replace_all(&self, text: &str, replacement: &str) -> String {
             self.regex.replace_all(&text, |caps: &onig::Captures| {
-                let mut replacement = replacement.to_owned();
-
-                for i in 1..caps.len() {
-                    replacement = replacement.replace(&format!("${}", i), caps.at(i).unwrap_or(""));
-                }
-
-                replacement
+                super::expand_groups(replacement, caps.len(), |i| caps.at(i).unwrap_or(""))
             })
         }
     }
@@ -518,5 +535,18 @@ cfg_if::cfg_if! {
         use regex_impl_onig as regex_impl;
     } else {
         use regex_impl_fancy as regex_impl;
+    }
+}
+
+#[cfg(test)]
+mod replacement_tests {
+    use super::*;
+
+    #[test]
+    fn groups_in_replacements() {
+        let regex = Regex::new("(a)(b)?".to_string());
+        for (replacement, expected) in [("$1x", "axc"), (r"\1x", "axc"), ("$12", "a2c"), ("$2$1", "ac"), ("$", "$c")] {
+            assert_eq!(regex.replace_all("ac", replacement), expected);
+        }
     }
 }
