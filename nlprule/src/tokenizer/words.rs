@@ -195,7 +195,8 @@ fn add_compound(word: &str, tagger: &Tagger, tokens: &mut Vec<String>) {
     }
 }
 
-/// The word without characters which LanguageTool ignores in this language: soft hyphens and accents.
+/// The word without characters which LanguageTool ignores in this language: soft hyphens and accents. All apostrophes
+/// are the same one, which is the typographic one in Breton.
 pub(super) fn clean<'t>(word: &'t str, language: &str) -> Cow<'t, str> {
     let is_ignored = |char| match char {
         '\u{AD}' | '\u{301}' => matches!(language, "be" | "ru" | "uk"),
@@ -207,6 +208,14 @@ pub(super) fn clean<'t>(word: &'t str, language: &str) -> Cow<'t, str> {
         '\u{2BC}' => language == "uk",
         _ => false,
     };
+    if language == "br" {
+        const OTHER_APOSTROPHES: &[char] = &['\'', '‘', 'ʼ'];
+        return if word.contains(OTHER_APOSTROPHES) && word.chars().nth(1).is_some() {
+            word.replace(OTHER_APOSTROPHES, "’").into()
+        } else {
+            word.into()
+        };
+    }
     let has_other_apostrophe = word.contains(is_other_apostrophe);
     if !has_other_apostrophe && !word.contains(is_ignored) || word.chars().all(is_ignored) || word == "\u{2019}" {
         return word.into();
@@ -244,6 +253,7 @@ pub(crate) fn split(text: &str, language: &str, tagger: &Tagger) -> Vec<Range<us
         "pt" => portuguese(text, tagger),
         "ro" => split_at_any(text, &format!("{},.;()[]{{}}!?:\"'’‘„“”…\\/\t\n\r«»<>%°-|=", SPACES)),
         "ru" => russian(text),
+        "tl" => split_at_any(text, &format!("{}-", SEPARATORS)),
         "uk" => super::ukrainian::split(text),
         _ => split_at_any(text, SEPARATORS),
     };

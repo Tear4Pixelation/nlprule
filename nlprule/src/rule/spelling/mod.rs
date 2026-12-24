@@ -440,7 +440,7 @@ impl Spelling {
                 || self.can_ignore(word);
             if !can_ignore {
                 for (offset, part) in self.parts(word) {
-                    let found = self.check_word(tokens, i, (offset, part), &mut matches, sentence.tagger(), synthesizer);
+                    let found = self.check_word(tokens, i, (offset, part), &mut matches, sentence, synthesizer);
                     matches.extend(found);
                 }
                 if is_first_word && i + 1 < tokens.len() {
@@ -470,9 +470,10 @@ impl Spelling {
         i: usize,
         (offset, word): (usize, &str),
         matches: &mut Vec<Match>,
-        tagger: &Tagger,
+        sentence: &Sentence,
         synthesizer: Option<&Synthesizer>,
     ) -> Option<Match> {
+        let tagger = sentence.tagger();
         // the reading of a token has another apostrophe than its text, see `EnglishTagger`
         let has_typographic_apostrophe = self.language == "en" && word.chars().count() > 1 && word.contains('’');
         if has_typographic_apostrophe && !self.is_misspelled(&word.replace('’', "'")) {
@@ -481,10 +482,20 @@ impl Spelling {
         let text = tokens[i].word().as_str();
         let (mut start, mut end) = (tokens[i].span().start(), tokens[i].span().end());
         if word.len() < text.len() {
-            start.byte += offset;
-            start.char += text[..offset].chars().count();
-            end.byte = start.byte + word.len();
-            end.char = start.char + word.chars().count();
+            let characters_before = text[..offset].chars().count();
+            let characters = word.chars().count();
+            // the word can have other apostrophes than the text, with another number of bytes
+            let original = sentence.slice(start.byte, end.byte);
+            if original.chars().count() == text.chars().count() {
+                let bytes = |count: usize| original.chars().take(count).map(char::len_utf8).sum::<usize>();
+                end.byte = start.byte + bytes(characters_before + characters);
+                start.byte += bytes(characters_before);
+            } else {
+                start.byte += offset;
+                end.byte = start.byte + word.len();
+            }
+            start.char += characters_before;
+            end.char = start.char + characters;
         }
         let found = Match {
             start,

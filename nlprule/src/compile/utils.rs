@@ -310,8 +310,8 @@ mod regex {
         };
     }
 
-    /// Rewrites two things in character classes which only Java understands like this: `\p{Punct}` is only the
-    /// punctuation of ASCII, and a hyphen after a predefined class is no range, as in `[\p{Punct}-–]`.
+    /// Rewrites things which only Java understands like this: `\p{Punct}`, `\w` and `\d` are only characters of
+    /// ASCII, and a hyphen after a predefined class is no range, as in `[\p{Punct}-–]`.
     pub fn normalize_classes(regex: &str) -> String {
         const PUNCTUATION: &str = r"!-/:-@\[-`{-~";
         let mut out = String::with_capacity(regex.len());
@@ -342,6 +342,12 @@ mod regex {
             match part {
                 r"\p{Punct}" if depth > 0 => out.push_str(PUNCTUATION),
                 r"\p{Punct}" => out.push_str(&format!("[{}]", PUNCTUATION)),
+                r"\w" if depth > 0 => out.push_str("a-zA-Z0-9_"),
+                r"\w" => out.push_str("[a-zA-Z0-9_]"),
+                r"\W" => out.push_str("[^a-zA-Z0-9_]"),
+                r"\d" if depth > 0 => out.push_str("0-9"),
+                r"\d" => out.push_str("[0-9]"),
+                r"\D" => out.push_str("[^0-9]"),
                 _ => out.push_str(part),
             }
             if is_predefined && rest.starts_with('-') && !rest.starts_with("-]") {
@@ -1017,7 +1023,7 @@ mod class_tests {
 
     #[test]
     fn classes_are_like_in_java() {
-        assert_eq!(normalize_classes(r"[\w-–]\s-x[a-z]"), r"[\w\-–]\s-x[a-z]");
+        assert_eq!(normalize_classes(r"[\w-–]\s-x[a-z]"), r"[a-zA-Z0-9_\-–]\s-x[a-z]");
         let regex = Regex::new(from_java_regex(r"[\p{Punct}-−–„&&[^!\.]]", true, true).unwrap());
         for char in [",", "-", "–", "„", "?"] {
             assert!(regex.is_match(char), "{}", char);
