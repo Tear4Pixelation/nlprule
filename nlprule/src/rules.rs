@@ -54,6 +54,8 @@ pub struct Rules {
     /// sentence like the pattern rules.
     #[serde(default)]
     pub(crate) regex_rules: Vec<crate::rule::regex_rule::RegexRuleDef>,
+    /// Rules which replace words from lists
+    pub(crate) replace_rules: Vec<crate::rule::replace::ReplaceRule>,
     /// Exceptions of the rules which are implemented in code
     pub(crate) exceptions: crate::rule::Exceptions,
     pub(crate) word_lists: crate::rule::WordLists,
@@ -215,6 +217,8 @@ impl Rules {
         let is_used = |rule_variant: Option<u8>| rule_variant.map_or(true, |other| other as usize == variant);
         self.rules.retain(|rule| is_used(rule.variant));
         self.regex_rules.retain(|rule| is_used(rule.variant));
+        let variant_code = self.variants.get(variant);
+        self.replace_rules.retain(|rule| rule.settings.variant.is_none() || rule.settings.variant.as_ref() == variant_code);
         self.index = Default::default();
         if !self.variants.is_empty() {
             self.variants.swap(0, variant);
@@ -473,6 +477,9 @@ impl Rules {
                     break;
                 }
             }
+        }
+        for rule in &self.replace_rules {
+            out.extend(rule.apply(sentence, self.synth.as_deref()));
         }
         out.extend(crate::builtins::word_repeat(
             sentence,
@@ -805,6 +812,7 @@ where
             builtin_lang: None,
             variants: Vec::new(),
             regex_rules: Vec::new(),
+            replace_rules: Vec::new(),
             exceptions: Default::default(),
             word_lists: Default::default(),
             index: Default::default(),

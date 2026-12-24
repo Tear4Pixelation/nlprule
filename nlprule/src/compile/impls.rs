@@ -429,6 +429,7 @@ impl Rules {
             builtin_lang: None,
             variants,
             regex_rules,
+            replace_rules: Vec::new(),
             exceptions: Default::default(),
             word_lists: Default::default(),
             index: Default::default(),

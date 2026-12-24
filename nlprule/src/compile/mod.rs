@@ -226,6 +226,10 @@ pub fn compile(
         let word_lists = paths.java_rules_path.with_file_name("java_lists.txt");
         rules.read_word_lists(&fs::read_to_string(word_lists)?);
     }
+    let replace_rules_path = paths.grammar_path.with_file_name("replace_rules.json");
+    if replace_rules_path.exists() {
+        rules.replace_rules = crate::rule::replace::from_json(&fs::read_to_string(replace_rules_path)?)?;
+    }
     if !keep_examples {
         rules.remove_examples();
         tokenizer.remove_examples();

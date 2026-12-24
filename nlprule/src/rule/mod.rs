@@ -24,6 +24,7 @@ pub(crate) mod index;
 pub(crate) mod post_filter;
 pub(crate) mod priorities;
 pub mod regex_rule;
+pub(crate) mod replace;
 pub mod synthesizer;
 
 use engine::Engine;
