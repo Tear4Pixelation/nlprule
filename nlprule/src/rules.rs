@@ -59,6 +59,8 @@ pub struct Rules {
     /// Exceptions of the rules which are implemented in code
     pub(crate) exceptions: crate::rule::Exceptions,
     pub(crate) word_lists: crate::rule::WordLists,
+    /// Rules which consist of a word list
+    pub(crate) tables: Vec<crate::rule::tables::TableRule>,
     /// Built when it is needed first
     #[serde(skip)]
     pub(crate) index: once_cell::sync::OnceCell<crate::rule::index::RuleIndex>,
@@ -217,6 +219,9 @@ impl Rules {
         let is_used = |rule_variant: Option<u8>| rule_variant.map_or(true, |other| other as usize == variant);
         self.rules.retain(|rule| is_used(rule.variant));
         self.regex_rules.retain(|rule| is_used(rule.variant));
+        if let Some(spelling) = &mut self.filter_data.spelling {
+            spelling.set_variant(variant);
+        }
         let variant_code = self.variants.get(variant);
         self.replace_rules.retain(|rule| rule.settings.variant.is_none() || rule.settings.variant.as_ref() == variant_code);
         self.index = Default::default();
@@ -355,11 +360,13 @@ impl Rules {
         // wins in clean_overlapping, so the casing rule replaces the speller
         // only when it is longer, and a pattern rule replaces both - as on
         // the LT server
-        let mut out = crate::builtins::morfologik_spelling(
+        let spelling = self.filter_data.spelling.as_ref();
+        let mut out = spelling.map_or(Vec::new(), |spelling| spelling.apply(sentence, self.synth.as_deref()));
+        out.extend(crate::builtins::morfologik_spelling(
             sentence,
             self.builtin_lang.as_deref(),
             self.filter_data.speller.as_ref(),
-        );
+        ));
         out.extend(crate::builtins::uppercase_sentence_start(
             sentence,
             self.builtin_lang.as_deref(),
@@ -382,10 +389,6 @@ impl Rules {
             self.builtin_lang.as_deref(),
         ));
         out.extend(crate::builtins::unpaired_brackets(
-            sentence,
-            self.builtin_lang.as_deref(),
-        ));
-        out.extend(crate::builtins::a_vs_an(
             sentence,
             self.builtin_lang.as_deref(),
         ));
@@ -416,6 +419,20 @@ impl Rules {
                 },
             ));
         }
+        out.extend(crate::rule::tables::apply(
+            &self.tables,
+            sentence,
+            crate::rule::tables::Resources {
+                language: self.builtin_lang.as_deref().unwrap_or(""),
+                exceptions: &self.exceptions,
+                synthesizer: self.synth.as_deref(),
+                speller: self.filter_data.speller.as_ref(),
+                spelling: self.filter_data.spelling.as_ref(),
+            },
+        ));
+        out.extend(ctx.text_suggestions.iter().filter(|suggestion| {
+            sentence.span().byte().contains(&suggestion.span().byte().start)
+        }).cloned());
         out.extend(crate::builtins::ru_verb_conjugation(
             sentence,
             self.builtin_lang.as_deref(),
@@ -619,6 +636,7 @@ impl Rules {
         // LT's text-level built-in rules see (previous sentence's last token,
         // numbered-list detection)
         let sentences: Vec<_> = tokenizer.pipe(text).collect();
+        let text_suggestions = std::rc::Rc::new(crate::rule::tables::apply_to_text(&self.tables, &sentences));
         let mut prev_last_token: Option<String> = None;
         let mut prev_numbered_list = false;
 
@@ -664,6 +682,7 @@ impl Rules {
                 is_only_sentence: sentences.len() == 1,
                 prev_last_token: prev_last_token.clone(),
                 prev_numbered_list,
+                text_suggestions: text_suggestions.clone(),
             };
 
             let mut sentence_suggestions = self.apply_with_context(sentence, &ctx);
@@ -821,6 +840,7 @@ where
             replace_rules: Vec::new(),
             exceptions: Default::default(),
             word_lists: Default::default(),
+            tables: Default::default(),
             index: Default::default(),
         }
     }

@@ -117,6 +117,7 @@ impl Rules {
         codec::write(&mut rules, &self.rules).expect("writing to a vector does not fail");
         vec![
             ("speller", codec::to_bytes(&data.speller)),
+            ("spelling", codec::to_bytes(&data.spelling)),
             ("multitoken", codec::to_bytes(&data.multitoken)),
             ("added compounds", codec::to_bytes(&data.added_compound)),
             ("synthesizer", codec::to_bytes(&self.synth)),
@@ -144,6 +145,7 @@ impl Rules {
     pub fn size_report(&self) -> Report {
         let mut walker = Walker::default();
         walker.add("speller", &self.filter_data.speller);
+        walker.add("spelling", &self.filter_data.spelling);
         walker.add("multitoken", &self.filter_data.multitoken);
         walker.add("simple replace", &self.filter_data.simple_replace);
         walker.add("synthesizer", &self.synth);

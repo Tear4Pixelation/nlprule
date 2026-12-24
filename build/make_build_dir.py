@@ -120,25 +120,6 @@ Requirements:
         help="Path to the accompanying tagger dictionary .info file.",
     )
     parser.add_argument(
-        "--chunker_token_model",
-        default=None,
-        help="""
-Path to the OpenNLP tokenizer binary. Binaries can be downloaded from here: http://opennlp.sourceforge.net/models-1.5/
-
-Only needed if the language requires a chunker (e. g. English).
-""",
-    )
-    parser.add_argument(
-        "--chunker_pos_model",
-        default=None,
-        help="Path to the OpenNLP POS tagger binary. See token model message for details.",
-    )
-    parser.add_argument(
-        "--chunker_chunk_model",
-        default=None,
-        help="Path to the OpenNLP chunker binary. See token model message for details.",
-    )
-    parser.add_argument(
         "--out_dir",
         type=lambda p: Path(p).absolute(),
         help="Directory to store the build files in.",
@@ -155,17 +136,8 @@ Only needed if the language requires a chunker (e. g. English).
         args.tag_dict_path,
         args.tag_info_path,
     )
-    if (
-        args.chunker_token_model is not None
-        and args.chunker_pos_model is not None
-        and args.chunker_chunk_model is not None
-    ):
-        write_chunker(
-            args.out_dir / "chunker.json",
-            args.chunker_token_model,
-            args.chunker_pos_model,
-            args.chunker_chunk_model,
-        )
+    if args.lang_code == "en":
+        write_chunker(args.out_dir / "chunker.json", args.lt_dir)
 
     open(args.out_dir / "lang_code.txt", "w").write(args.lang_code)
 

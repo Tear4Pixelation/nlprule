@@ -14,6 +14,7 @@ import lxml.etree as ET
 VARIANTS = {
     "pt": {"pt-PT": "pt-PT", "pt-BR": "pt-BR"},
     "de": {"de-DE": "de-DE-AT"},
+    "en": {"en-US": "en-US"},
     "nl": {"nl-NL": "nl-NL"},
 }
 

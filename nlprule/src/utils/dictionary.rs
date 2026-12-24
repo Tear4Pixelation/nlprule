@@ -236,6 +236,20 @@ mod build {
             }
             Dictionary(builder.finish())
         }
+
+        /// Builds a dictionary from pairs in ascending order of the bytes of the keys.
+        pub fn from_sorted<'a>(entries: impl Iterator<Item = (&'a str, Vec<u8>)>) -> Self {
+            let mut builder = Builder::default();
+            let mut entry = Vec::new();
+            for (key, value) in entries {
+                entry.clear();
+                entry.extend_from_slice(key.as_bytes());
+                entry.push(SEPARATOR);
+                entry.extend(value);
+                builder.insert(&entry);
+            }
+            Dictionary(builder.finish())
+        }
     }
 
     impl Inflections {

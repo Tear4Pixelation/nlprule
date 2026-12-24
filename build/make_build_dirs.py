@@ -25,6 +25,8 @@ import logging
 import lxml.etree as ET
 import wordfreq
 
+from chunker import write_chunker
+
 MAX_TABLE_LINES = 10000
 
 LT_MASTER = "https://raw.githubusercontent.com/languagetool-org/languagetool/master"
@@ -727,6 +729,10 @@ def make_build_dir(lang, lt_dir, out_root, java, classpath, keep_going):
     )
 
     make_filter_data(lang, lt_dir, resource_dir, dist_rules, out_dir, java, classpath)
+
+    # LanguageTool has a statistical chunker only for English
+    if lang == "en":
+        write_chunker(out_dir / "chunker.json", lt_dir)
 
     (out_dir / "lang_code.txt").write_text(lang)
     logging.info("%s: done", lang)

@@ -17,6 +17,7 @@ pub(crate) mod dutch;
 pub mod filter_data;
 pub mod filter_java;
 pub(crate) mod disambiguation;
+mod english;
 pub(crate) mod engine;
 pub(crate) mod german;
 pub(crate) mod grammar;
@@ -26,7 +27,9 @@ pub(crate) mod post_filter;
 pub(crate) mod priorities;
 pub mod regex_rule;
 pub(crate) mod replace;
+pub(crate) mod spelling;
 pub mod synthesizer;
+pub(crate) mod tables;
 pub(crate) mod text;
 
 use engine::Engine;

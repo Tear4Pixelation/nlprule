@@ -696,6 +696,8 @@ pub fn has_diacritics(s: &str) -> bool {
 #[derive(Serialize, Deserialize, Default)]
 pub struct FilterData {
     pub speller: Option<SpellerDict>,
+    /// The spell checker of the languages which use Morfologik, instead of `speller`
+    pub(crate) spelling: Option<super::spelling::Spelling>,
     pub multitoken: Option<MultitokenSuggester>,
     /// `wrong-form` (lowercased) -> `[(correct form, postag)]`
     pub confusion_pairs: Option<HashMap<String, Vec<(String, String)>>>,

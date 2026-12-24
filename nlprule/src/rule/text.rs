@@ -25,6 +25,8 @@ struct Config {
     quotes: Option<(&'static str, &'static [(&'static str, &'static str)])>,
     /// `DuUpperLowerCaseRule` of German
     german_pronouns: bool,
+    /// `AvsAnRule` of English
+    english_articles: bool,
 }
 
 const IBERIAN_BRACKETS: &[(&str, &str)] =
@@ -45,6 +47,7 @@ impl Config {
             inverted_marks: false,
             quotes: None,
             german_pronouns: false,
+            english_articles: false,
         };
         Some(match language {
             "fr" => Config {
@@ -63,6 +66,13 @@ impl Config {
                 ..config
             },
             "br" => config,
+            "en" => Config {
+                word_repeat: true,
+                brackets: Some(("EN_UNPAIRED_BRACKETS", &[("[", "]"), ("(", ")"), ("{", "}")])),
+                quotes: Some(("EN_UNPAIRED_QUOTES", &[("“", "”"), ("\"", "\""), ("'", "'"), ("‘", "’")])),
+                english_articles: true,
+                ..config
+            },
             // the rule for repeated words is in `german`
             "de" => Config {
                 brackets: Some(("UNPAIRED_BRACKETS", &[("[", "]"), ("(", ")"), ("{", "}")])),
@@ -196,6 +206,7 @@ pub(crate) fn ids(language: Option<&str>) -> Vec<&'static str> {
         (config.whitespace_before_punctuation, "WHITESPACE_PUNCTUATION"),
         (config.inverted_marks, "ES_QUESTION_MARK"),
         (config.german_pronouns, "DE_DU_UPPER_LOWER"),
+        (config.english_articles, "EN_A_VS_AN"),
     ];
     let mut ids: Vec<_> = rules.iter().filter(|(is_used, _)| *is_used).map(|(_, id)| *id).collect();
     ids.extend(config.brackets.map(|(id, _)| id));
@@ -218,13 +229,13 @@ fn double_punctuation_id(language: Option<&str>) -> &'static str {
 }
 
 /// A word or a single whitespace character
-struct Part<'t> {
-    text: &'t str,
-    start: Position,
-    end: Position,
+pub(super) struct Part<'t> {
+    pub(super) text: &'t str,
+    pub(super) start: Position,
+    pub(super) end: Position,
     is_whitespace: bool,
     /// `None` for whitespace
-    token: Option<&'t Token<'t>>,
+    pub(super) token: Option<&'t Token<'t>>,
 }
 
 impl Part<'_> {
@@ -283,7 +294,7 @@ fn parts<'t>(sentence: &'t Sentence<'t>) -> Vec<Part<'t>> {
     parts
 }
 
-fn suggestion(id: &str, message: &str, start: Position, end: Position, replacements: Vec<String>) -> Suggestion {
+pub(super) fn suggestion(id: &str, message: &str, start: Position, end: Position, replacements: Vec<String>) -> Suggestion {
     Suggestion::new(
         id.to_string(),
         message.to_string(),
@@ -311,6 +322,9 @@ pub(crate) fn apply(sentence: &Sentence, language: Option<&str>) -> Vec<Suggesti
     if config.word_repeat {
         word_repeat(&words, language.unwrap_or(""), &mut matches);
     }
+    if config.english_articles {
+        super::english::a_or_an(&words, &mut matches);
+    }
     if config.french_whitespace {
         french_whitespace(&parts, &mut matches);
     }
@@ -335,7 +349,7 @@ pub(crate) fn apply_to_text(sentences: &[Sentence], language: Option<&str>) -> V
             sentence_whitespace(sentences, sentence_whitespace_id(language), &mut matches);
         }
         if let Some((id, symbols)) = config.quotes {
-            unpaired_quotes(sentences, id, symbols, &mut matches);
+            unpaired_quotes(sentences, language.unwrap_or(""), id, symbols, &mut matches);
         }
         if config.german_pronouns {
             matches.extend(super::german::du_casing(sentences));
@@ -510,6 +524,7 @@ fn is_wanted_repetition(words: &[&Part], i: usize, language: &str) -> bool {
     let (previous, word) = (words[i - 1], words[i]);
     let lowercase = word.text.to_lowercase();
     match language {
+        "en" => super::english::is_wanted_repetition(words, i),
         "es" | "ca" => {
             [previous, word].iter().any(|part| has_tag(part.token, |tag| tag == "_allow_repeat"))
                 || (language == "ca" && has_tag(word.token, |tag| tag == "LOC_ADV"))
@@ -744,7 +759,13 @@ fn unpaired_brackets(
 }
 
 /// `GenericUnpairedQuotesRule`
-fn unpaired_quotes(sentences: &[Sentence], id: &str, symbols: &[(&str, &str)], matches: &mut Vec<Suggestion>) {
+fn unpaired_quotes(
+    sentences: &[Sentence],
+    language: &str,
+    id: &str,
+    symbols: &[(&str, &str)],
+    matches: &mut Vec<Suggestion>,
+) {
     let counterpart = |text: &str| {
         let is_opening = symbols.iter().find(|(opening, _)| *opening == text).map(|(_, closing)| *closing);
         is_opening.or_else(|| symbols.iter().find(|(_, closing)| *closing == text).map(|(opening, _)| *opening))
@@ -763,8 +784,16 @@ fn unpaired_quotes(sentences: &[Sentence], id: &str, symbols: &[(&str, &str)], m
             let text = token.word().as_str();
             let is_apostrophe = matches!(text, "‘" | "’" | "'");
             let is_glued = tokens.get(i + 1).map_or(false, |next| !next.has_space_before() && !is_no_word(next));
+            // `isNotBeginningApostrophe` and `isNotEndingApostrophe`
+            let (starts_word, ends_word) = if language == "en" {
+                let is_apostrophe = super::english::is_apostrophe(token);
+                (is_apostrophe, is_apostrophe)
+            } else {
+                let is_after_word = !token.has_space_before() && i > 0 && !is_no_word(&tokens[i - 1]);
+                (is_apostrophe && is_glued, is_apostrophe && is_after_word)
+            };
             if is_opening_quote(tokens, i, symbols) {
-                if is_apostrophe && is_glued {
+                if starts_word {
                     last_apostrophe = Some(text);
                     continue;
                 }
@@ -777,7 +806,7 @@ fn unpaired_quotes(sentences: &[Sentence], id: &str, symbols: &[(&str, &str)], m
                 }
                 open.push((text, token));
             } else if is_closing_quote(tokens, i, symbols, &open) {
-                if is_apostrophe && is_glued {
+                if starts_word {
                     last_apostrophe = Some(text);
                     continue;
                 }
@@ -790,7 +819,7 @@ fn unpaired_quotes(sentences: &[Sentence], id: &str, symbols: &[(&str, &str)], m
                     open.pop();
                     last_apostrophe = last_apostrophe.filter(|last| *last != opening);
                     was_inch |= is_inch;
-                } else if !is_apostrophe || token.has_space_before() || i == 0 || is_no_word(&tokens[i - 1]) {
+                } else if !ends_word {
                     if is_inch || text == "\"" && was_inch {
                         was_inch = false;
                     } else if last_apostrophe == Some(text) {
