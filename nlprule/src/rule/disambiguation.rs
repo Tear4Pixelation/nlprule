@@ -56,8 +56,9 @@ impl PosFilter {
 /// The actions of LanguageTool's `DisambiguationPatternRuleReplacer`, `match` is resolved while compiling.
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub enum Disambiguation {
-    /// Remove the given readings, one per word. An empty tag or lemma stands for any.
-    Remove(Vec<owned::WordData>),
+    /// Remove the given readings, one per word. An empty tag or lemma stands for any. If there is a text, the word has
+    /// to be exactly this one, so "он" does not include "Он".
+    Remove(Vec<(owned::WordData, Option<String>)>),
     /// Remove the readings with such a tag from the first word
     RemoveTag(PosFilter),
     Add(Vec<owned::WordData>),
@@ -129,8 +130,9 @@ impl Disambiguation {
         match self {
             Disambiguation::Remove(datas) if datas.len() == change.count => {
                 let datas = datas.iter().skip(starts_sentence as usize);
-                for (token, data) in tokens[all].iter_mut().zip(datas) {
-                    if !(data.pos.as_ref().is_empty() && data.lemma.as_ref().is_empty()) {
+                for (token, (data, text)) in tokens[all].iter_mut().zip(datas) {
+                    let is_text = text.as_ref().map_or(true, |text| text == token.word().as_str());
+                    if is_text && !(data.pos.as_ref().is_empty() && data.lemma.as_ref().is_empty()) {
                         token.word_mut().retain(|reading| !is_reading(data, reading));
                     }
                 }

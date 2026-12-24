@@ -18,6 +18,8 @@ pub(crate) struct MultiwordOptions {
     all_uppercase: bool,
     titlecase: bool,
     ignore_spelling: bool,
+    /// Whether all words get the tag `<TAG>`, not only the first one (`MultiWordChunker2`)
+    marks_all_words: bool,
     /// The tag of all phrases, `None` if the list has tags
     #[serde(skip)]
     #[allow(dead_code)] // used in compile module
@@ -59,6 +61,7 @@ impl MultiwordOptions {
                 MultiwordOptions { first_capitalized: true, ..global(NO_TAG, true) },
                 MultiwordOptions { ignore_spelling: true, ..own },
             ],
+            "uk" => vec![MultiwordOptions { first_capitalized: true, marks_all_words: true, ..Default::default() }],
             // the phrases of German are only needed for the speller, see `builtins`
             "de" => Vec::new(),
             _ => vec![MultiwordOptions::default()],
@@ -185,6 +188,10 @@ impl MultiwordList {
                     let lemma = tagger.id_word(self.phrase(index).into());
                     let reading = |tag: &str| WordData::new(lemma.clone(), tagger.id_tag_stored(tag));
                     if tag == NO_TAG {
+                    } else if self.options.marks_all_words {
+                        for token in &mut tokens[first..=last] {
+                            token.word_mut().push(reading(&format!("<{}>", tag)));
+                        }
                     } else if first < last {
                         tokens[first].word_mut().push(reading(&format!("<{}>", tag)));
                         tokens[last].word_mut().push(reading(&format!("</{}>", tag)));

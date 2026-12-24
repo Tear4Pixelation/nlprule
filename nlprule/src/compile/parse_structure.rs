@@ -1555,10 +1555,12 @@ impl DisambiguationRule {
             .unwrap_or_default();
 
         let mut word_datas = Vec::new();
+        let mut word_texts = Vec::new();
         let mut selector = None;
         for part in data.disambig.word_datas.unwrap_or_default() {
             match part {
                 structure::DisambiguationPart::WordData(x) => {
+                    word_texts.push(x.text.as_ref().map(|text| text.to_string()));
                     word_datas.push(owned::WordData::from_structure(x, info))
                 }
                 structure::DisambiguationPart::Match(x) => selector = Some(x),
@@ -1572,7 +1574,7 @@ impl DisambiguationRule {
                 Some(postag) if word_datas.is_empty() => {
                     Disambiguation::RemoveTag(parse_pos_filter(postag, Some("yes"), info))
                 }
-                _ => Disambiguation::Remove(word_datas),
+                _ => Disambiguation::Remove(word_datas.into_iter().zip(word_texts).collect()),
             }),
             Some("add") => Ok(Disambiguation::Add(word_datas)),
             Some("filter") if selector.is_none() => {
