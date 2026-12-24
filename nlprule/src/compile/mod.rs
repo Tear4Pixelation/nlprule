@@ -203,6 +203,8 @@ pub fn compile(
     let synth_kind = match lang_code.trim() {
         "de" => crate::rule::synthesizer::SynthesizerKind::German,
         "ca" => crate::rule::synthesizer::SynthesizerKind::Catalan,
+        "pl" => crate::rule::synthesizer::SynthesizerKind::Polish,
+        "fr" => crate::rule::synthesizer::SynthesizerKind::French,
         _ => crate::rule::synthesizer::SynthesizerKind::Default,
     };
     let synthesizer = crate::rule::synthesizer::from_dumps(

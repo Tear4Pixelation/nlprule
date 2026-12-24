@@ -104,6 +104,8 @@ pub enum PosTagSelector {
         /// matches (mirroring `MatchState.getTargetPosTag`'s empty fallback).
         raw: String,
         replace: Option<String>,
+        /// Whether the replaced tag is adjusted by the synthesizer
+        sets_pos: bool,
     },
 }
 
@@ -122,6 +124,7 @@ impl PosTagSelector {
                 regex,
                 raw,
                 replace,
+                sets_pos,
             } => {
                 let matching: Vec<&str> = pos_tags
                     .iter()
@@ -147,6 +150,7 @@ impl PosTagSelector {
                         matching
                             .iter()
                             .map(|tag| regex.replace_all(tag, replace))
+                            .map(|tag| if *sets_pos { synth.pos_tag_correction(tag) } else { tag })
                             .collect::<Vec<_>>()
                             .join("|")
                     }
@@ -422,20 +426,16 @@ impl Match {
                     .filter(|pos| !SPECIAL_TAGS.contains(&pos.as_str()))
                     .collect();
 
-                // the readings used for synthesis: the static lemma (single pseudo-reading),
+                // the lemmas and tags of the readings used for synthesis: the static lemma (single pseudo-reading),
                 // or the token's readings
-                let synth_readings: Vec<String> = match &self.static_lemma {
-                    Some(lemma) => vec![lemma.clone()],
-                    None => graph
+                let synth_readings: Vec<(String, String)> = match (&self.static_lemma, postag) {
+                    (Some(lemma), PosTagSelector::Exact(tag)) => vec![(lemma.clone(), tag.clone())],
+                    (Some(lemma), PosTagSelector::Regex { raw, .. }) => vec![(lemma.clone(), raw.clone())],
+                    (None, _) => graph
                         .by_id(self.id)
                         .tokens(sentence)
-                        .flat_map(|token| {
-                            token
-                                .word()
-                                .tags()
-                                .iter()
-                                .map(|tag| tag.lemma().as_str().to_string())
-                        })
+                        .flat_map(|token| token.word().tags())
+                        .map(|reading| (reading.lemma().as_str().to_string(), reading.pos().as_str().to_string()))
                         .collect(),
                 };
 
@@ -445,7 +445,7 @@ impl Match {
                     PosTagSelector::Exact(tag) => {
                         let mut set: Vec<String> = synth_readings
                             .iter()
-                            .flat_map(|lemma| synth.lookup(lemma, tag))
+                            .flat_map(|(lemma, _)| synth.lookup(lemma, tag))
                             .collect();
                         set.sort();
                         set.dedup();
@@ -460,19 +460,13 @@ impl Match {
                             );
                             if !target.is_empty() {
                                 // the target tag is used as a regular expression itself,
-                                // mirroring synthesize(token, target, true).
-                                // it can contain syntax not valid for the regex backend
-                                // (e.g. leftover backreferences); fall back instead of panicking
-                                let regex = Regex::new(format!("^(?:{})$", target));
-                                if regex.try_compile().is_ok() {
-                                    let mut set: Vec<String> = synth_readings
-                                        .iter()
-                                        .flat_map(|lemma| synth.synthesize_regex(lemma, &regex))
-                                        .collect();
-                                    set.sort();
-                                    set.dedup();
-                                    word_forms = set;
-                                }
+                                // mirroring synthesize(token, target, true)
+                                word_forms = synth_readings
+                                    .iter()
+                                    .flat_map(|(lemma, tag)| synth.synthesize_reading(lemma, tag, &target))
+                                    .collect();
+                                word_forms.sort();
+                                word_forms.dedup();
                             }
                         }
 
@@ -500,16 +494,13 @@ impl Match {
 
         // append skipped tokens if requested
         if self.include_skipped.is_some() {
-            let skipped = skipped_tokens_text(self.id, sentence, graph);
-
-            if !skipped.is_empty() {
-                forms = forms
-                    .into_iter()
-                    .map(|form| match self.include_skipped {
-                        Some(IncludeSkipped::Following) => skipped.clone(),
-                        _ => format!("{}{}", form, skipped),
-                    })
-                    .collect();
+            let is_only_skipped = matches!(self.include_skipped, Some(IncludeSkipped::Following));
+            let skipped = skipped_tokens_text(self.id, sentence, graph, is_only_skipped);
+            if is_only_skipped {
+                return vec![skipped];
+            }
+            for form in &mut forms {
+                form.push_str(&skipped);
             }
         }
 
@@ -522,27 +513,27 @@ impl Match {
 }
 
 /// Gets the text of the tokens skipped between the graph element `id` and the next element.
-fn skipped_tokens_text(id: GraphId, sentence: &MatchSentence, graph: &MatchGraph) -> String {
-    let index = graph.get_index(id);
+fn skipped_tokens_text(id: GraphId, sentence: &MatchSentence, graph: &MatchGraph, is_only_skipped: bool) -> String {
+    let next_index = match graph.find_index(GraphId(id.0 + 1)) {
+        Some(index) => index,
+        None => return String::new(),
+    };
+    let end = graph.by_id(id).tokens(sentence).last().map(|token| token.span().char().end);
+    let next_start = graph.by_index(next_index).tokens(sentence).next().map(|token| token.span().char().start);
+    let (end, next_start) = match (end, next_start) {
+        (Some(end), Some(next_start)) => (end, next_start),
+        _ => return String::new(),
+    };
 
-    let this_end = graph
-        .by_index(index)
-        .tokens(sentence)
-        .last()
-        .map(|token| token.span().end());
-
-    let next_start = graph
-        .groups()
-        .get(index + 1)
-        .and_then(|group| group.tokens(sentence).next())
-        .map(|token| token.span().start());
-
-    match (this_end, next_start) {
-        (Some(end), Some(start)) if start > end => {
-            sentence.slice(Span::from_positions(end, start)).to_string()
+    let mut text = String::new();
+    let skipped = sentence.iter().filter(|token| token.span().char().start >= end && token.span().char().end <= next_start);
+    for (i, token) in skipped.enumerate() {
+        if token.has_space_before() && !(i == 0 && is_only_skipped) {
+            text.push(' ');
         }
-        _ => String::new(),
+        text.push_str(token.word().as_str());
     }
+    text
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -555,6 +546,8 @@ pub enum SynthesizerPart {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Synthesizer {
     pub(crate) use_titlecase_adjust: bool,
+    /// Whether corrections with words which the tagger does not know are left out (`suppress_misspelled`)
+    pub(crate) suppresses_misspelled: bool,
     pub(crate) parts: Vec<SynthesizerPart>,
 }
 
@@ -585,7 +578,10 @@ impl Synthesizer {
                     }
                 }
                 SynthesizerPart::Match(m) => {
-                    let forms = m.apply(sentence, graph, synth);
+                    let mut forms = m.apply(sentence, graph, synth);
+                    if self.suppresses_misspelled {
+                        forms.retain(|form| form.is_empty() || sentence.tagger().get_tags(form).next().is_some());
+                    }
 
                     if forms.is_empty() {
                         return Vec::new();
@@ -608,6 +604,11 @@ impl Synthesizer {
                     outputs = next;
                 }
             }
+        }
+
+        if self.suppresses_misspelled {
+            // forms which could not be synthesized are in parentheses
+            outputs.retain(|output| output.find('(').map_or(true, |start| !output[start..].contains(')')));
         }
 
         let starts_with_conversion = match &self.parts[..] {

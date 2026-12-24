@@ -719,7 +719,10 @@ pub fn apply_suggestions(text: &str, suggestions: &[Suggestion]) -> String {
     let mut chars: Vec<_> = text.chars().collect();
 
     for suggestion in suggestions {
-        let replacement: Vec<_> = suggestion.replacements()[0].chars().collect();
+        let replacement: Vec<_> = match suggestion.replacements().first() {
+            Some(replacement) => replacement.chars().collect(),
+            None => continue,
+        };
         chars.splice(
             (suggestion.span().char().start as isize + offset) as usize
                 ..(suggestion.span().char().end as isize + offset) as usize,

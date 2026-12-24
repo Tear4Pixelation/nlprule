@@ -23,6 +23,10 @@ pub enum SynthesizerKind {
     /// CatalanSynthesizer: verb synthesis over a valencia-variant dictionary,
     /// falling back to central-variant verb tags when the base lookup is empty.
     Catalan,
+    /// PolishSynthesizer: the dictionary has negated forms only without their prefix "nie".
+    Polish,
+    /// FrenchSynthesizer: some forms of the dictionary are never used.
+    French,
 }
 
 impl Default for SynthesizerKind {
@@ -93,6 +97,7 @@ impl Synthesizer {
             results.retain(|x| !remove_forms.contains(x));
         }
 
+        results.retain(|form| !self.is_exception(form));
         results
     }
 
@@ -105,6 +110,38 @@ impl Synthesizer {
             return self.synthesize_regex_catalan(lemma, pos_regex);
         }
         self.synthesize_regex_base(lemma, pos_regex)
+    }
+
+    /// Like [Synthesizer::synthesize_regex], for a reading of a word with this tag. The target can have syntax which
+    /// is not valid (e.g. leftover references to groups), there are no forms then.
+    pub fn synthesize_reading(&self, lemma: &str, tag: &str, target: &str) -> Vec<String> {
+        let synthesize = |target: &str| {
+            let regex = Regex::new(format!("^(?:{})$", target));
+            if regex.try_compile().is_ok() {
+                self.synthesize_regex(lemma, &regex)
+            } else {
+                Vec::new()
+            }
+        };
+        if self.kind != SynthesizerKind::Polish {
+            return synthesize(target);
+        }
+
+        const NEGATION: &str = ":neg";
+        let target = target.replace('+', "|");
+        let has = |tag: &str, part: &str| tag.find(part).map_or(false, |index| index > 0);
+        let is_compared = has(&target, "com") || has(&target, "sup");
+        if !has(&target, NEGATION) && (!has(tag, NEGATION) || is_compared) {
+            return synthesize(&target);
+        }
+        let forms = synthesize(&target.replace(NEGATION, ":aff?"));
+        forms.into_iter().map(|form| format!("nie{}", form)).collect()
+    }
+
+    /// Whether a form of the dictionary must not be used, `isException` of the French synthesizer
+    fn is_exception(&self, form: &str) -> bool {
+        let is_correct = ["burkinabè", "koinè", "épistémè"].contains(&form.to_lowercase().as_str());
+        self.kind == SynthesizerKind::French && (form.starts_with("qq") || form.ends_with('è') && !is_correct)
     }
 
     /// Mirrors `CatalanSynthesizer.synthesize(token, posTag, true)`: regional
@@ -182,6 +219,7 @@ impl Synthesizer {
             }
         }
 
+        results.retain(|form| !self.is_exception(form));
         results.sort();
         results.dedup();
         results
@@ -204,11 +242,26 @@ impl Synthesizer {
         pos_tags[pos_tags.len() - 1].to_string()
     }
 
-    /// Mirrors `BaseSynthesizer.getPosTagCorrection` (and overrides e.g. in German).
+    /// Mirrors `BaseSynthesizer.getPosTagCorrection` and its override for Polish, where a part of the tag can have
+    /// several values ("nom.acc"), of which one is enough.
     pub fn pos_tag_correction(&self, pos_tag: String) -> String {
-        match self.kind {
-            SynthesizerKind::German | SynthesizerKind::Default | SynthesizerKind::Catalan => pos_tag,
+        if self.kind != SynthesizerKind::Polish {
+            return pos_tag;
         }
+        let is_lowercase = |char: Option<char>| char.map_or(false, |char| char.is_ascii_lowercase());
+        let has_values = |part: &str| {
+            part.match_indices('.').any(|(dot, _)| {
+                is_lowercase(part[..dot].chars().next_back()) && is_lowercase(part[dot + 1..].chars().next())
+            })
+        };
+        let parts = pos_tag.split(':').map(|part| {
+            if has_values(part) {
+                format!("(.*{}.*)", part.replace('.', ".*|.*"))
+            } else {
+                part.to_string()
+            }
+        });
+        parts.collect::<Vec<_>>().join(":")
     }
 
     pub fn is_empty(&self) -> bool {
