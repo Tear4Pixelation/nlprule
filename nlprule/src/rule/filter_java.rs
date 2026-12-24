@@ -802,7 +802,13 @@ fn is_known_word_ctx(ctx: &FilterCtx, word: &str) -> bool {
     if word.is_empty() {
         return false;
     }
-    if let Some(speller) = ctx.data.speller.as_ref() {
+    if let Some(spelling) = ctx.data.spelling.as_ref() {
+        let is_known = |word: &str| !spelling.is_misspelled(word);
+        let mut words = word.split_whitespace();
+        if words.all(|word| is_known(word) || (word.contains('-') && word.split('-').all(is_known))) {
+            return true;
+        }
+    } else if let Some(speller) = ctx.data.speller.as_ref() {
         if !speller.is_empty() {
             let mut any = false;
             for token in word.split(|c: char| c.is_whitespace() || c == '-') {
@@ -2569,6 +2575,9 @@ fn make_wrong(s: &str) -> String {
 
 /// `getSpellingSuggestions`: near words from the speller dictionary.
 fn spelling_suggestions(ctx: &FilterCtx, variant: FindSuggVariant, word: &str) -> Vec<String> {
+    if let Some(spelling) = ctx.data.spelling.as_ref() {
+        return spelling.similar_words(word);
+    }
     let speller = match ctx.data.speller.as_ref() {
         Some(s) if !s.is_empty() => s,
         _ => return Vec::new(),
@@ -3489,7 +3498,9 @@ fn number_in_word(ctx: &mut FilterCtx, replacements: Vec<String>) -> Option<Java
         out.push(without_digits.clone());
     }
     if out.is_empty() {
-        if let Some(speller) = ctx.data.speller.as_ref() {
+        if let Some(spelling) = ctx.data.spelling.as_ref() {
+            out = spelling.corrections(&without_digits, ctx.tagger);
+        } else if let Some(speller) = ctx.data.speller.as_ref() {
             out = speller.find_similar(&without_digits, 2);
         }
     }
@@ -5483,7 +5494,7 @@ fn transform_davant(input_pronom: &str, next_word: &str) -> String {
     }
 }
 
-fn transform_darrere(input_pronom: &str, previous_word: &str) -> String {
+pub(crate) fn transform_darrere(input_pronom: &str, previous_word: &str) -> String {
     if apostrophe_needed_end(previous_word) {
         transform_pronoun(input_pronom, PronounPosition::DarrereApos)
     } else {

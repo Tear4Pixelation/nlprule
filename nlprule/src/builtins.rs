@@ -108,7 +108,7 @@ fn is_dutch_initial(token: &str) -> bool {
     matches!(token, "k" | "m" | "n" | "r" | "s" | "t")
 }
 
-fn is_url(token: &str) -> bool {
+pub(crate) fn is_url(token: &str) -> bool {
     for protocol in ["http", "https", "ftp"] {
         if token.starts_with(&format!("{protocol}://")) {
             return true;
@@ -117,7 +117,7 @@ fn is_url(token: &str) -> bool {
     token.starts_with("www.") || NO_PROTOCOL_URL.is_match(token)
 }
 
-fn is_email(token: &str) -> bool {
+pub(crate) fn is_email(token: &str) -> bool {
     E_MAIL.is_match(token)
 }
 
@@ -137,7 +137,7 @@ fn is_ukrainian_list_letter(token: &str) -> bool {
 
 /// Port of `StringTools.uppercaseFirstChar` (the one-argument version; LT's
 /// rule does not use the Dutch IJ variant).
-fn uppercase_first_char(s: &str) -> String {
+pub(crate) fn uppercase_first_char(s: &str) -> String {
     if s.is_empty() {
         return s.to_string();
     }
@@ -172,7 +172,7 @@ fn is_immunized(token: &crate::types::Token) -> bool {
     token.chunks().iter().any(|c| c == "_immunized")
 }
 
-fn is_spelling_ignored_token(token: &crate::types::Token) -> bool {
+pub(crate) fn is_spelling_ignored_token(token: &crate::types::Token) -> bool {
     token
         .chunks()
         .iter()

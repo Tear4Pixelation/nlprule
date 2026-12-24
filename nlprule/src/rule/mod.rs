@@ -26,6 +26,7 @@ pub(crate) mod post_filter;
 pub(crate) mod priorities;
 pub mod regex_rule;
 pub(crate) mod replace;
+pub(crate) mod spelling;
 pub mod synthesizer;
 pub(crate) mod tables;
 pub(crate) mod text;
