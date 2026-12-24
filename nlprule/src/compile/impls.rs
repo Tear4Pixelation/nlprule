@@ -32,7 +32,7 @@ use crate::{
     types::*,
     utils::{
         codec::{BitMask, Shared},
-        dictionary::Inflections,
+        dictionary::{Direction, Inflections},
         regex::Regex,
     },
 };
@@ -182,13 +182,13 @@ impl Tagger {
         let entries: Vec<_> = lines.par_iter().map(|(word, lemma, tag)| (*word, *lemma, tag_ids[tag])).collect();
         drop(lines);
 
+        let readings = if lang_options.has_paradigms {
+            Inflections::with_paradigms(&entries, Direction::FormsToLemmas)
+        } else {
+            Inflections::with_compounds(&entries, compound_starts, super::compound_tags(&tag_ids), false)
+        };
         let tagger = Tagger {
-            readings: Inflections::with_compounds(
-                &entries,
-                compound_starts,
-                super::compound_tags(&tag_ids),
-                false,
-            ),
+            readings,
             word_ids: Default::default(),
             tag_store,
             lang_options,

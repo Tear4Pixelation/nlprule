@@ -260,12 +260,15 @@ impl Synthesizer {
 #[cfg(feature = "compile")]
 mod build {
     use super::*;
+    use crate::utils::dictionary::Direction;
 
     /// Builds a synthesizer from the build directory dumps:
     /// * `synth.dump`: lines of `lemma|POS<TAB>form`, **sorted by key**
     /// * manual lists: lines of `form<TAB>lemma<TAB>POS`
     ///
     /// Only the forms with the tags for which `is_needed` is true are added.
+    ///
+    /// If `has_paradigms` is true, the forms of a lemma are in the order of their tags.
     ///
     /// Missing files are simply skipped.
     pub(crate) fn from_dumps(
@@ -274,6 +277,7 @@ mod build {
         kind: SynthesizerKind,
         is_needed: impl Fn(&str) -> bool,
         compound_starts: &std::collections::HashSet<String>,
+        has_paradigms: bool,
     ) -> Synthesizer {
         use rayon::prelude::*;
         use std::{
@@ -332,6 +336,12 @@ mod build {
 
         let mut tag_ids: HashMap<&str, u16> = HashMap::new();
         let mut entries = Vec::with_capacity(lines.len());
+        if has_paradigms {
+            let mut tags: Vec<&str> = lines.iter().map(|(_, _, tag)| *tag).collect::<HashSet<_>>().into_iter().collect();
+            tags.sort_unstable();
+            tag_ids = (0..).zip(&tags).map(|(i, tag)| (*tag, i)).collect();
+            synthesizer.tags = tags.into_iter().map(str::to_string).collect();
+        }
         for (lemma, form, tag) in lines {
             let next_id = u16::try_from(tag_ids.len()).expect("there are less than 65536 tags");
             let tag_id = *tag_ids.entry(tag).or_insert(next_id);
@@ -340,8 +350,12 @@ mod build {
             }
             entries.push((lemma, form, tag_id));
         }
-        let compound_tags = crate::compile::compound_tags(&tag_ids);
-        synthesizer.forms = Inflections::with_compounds(&entries, compound_starts, compound_tags, true);
+        synthesizer.forms = if has_paradigms {
+            Inflections::with_paradigms(&entries, Direction::LemmasToForms)
+        } else {
+            let compound_tags = crate::compile::compound_tags(&tag_ids);
+            Inflections::with_compounds(&entries, compound_starts, compound_tags, true)
+        };
 
         synthesizer
     }

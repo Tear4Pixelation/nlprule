@@ -202,6 +202,9 @@ pub(crate) struct TaggerLangOptions {
     /// Whether the readings depend on the capitals and the words around as in LT's `GermanTagger`.
     #[serde(default)]
     pub german: bool,
+    /// Whether the dictionary has so many forms of each lemma that it is stored as paradigms
+    #[serde(default)]
+    pub has_paradigms: bool,
 }
 
 impl Default for TaggerLangOptions {
@@ -213,6 +216,7 @@ impl Default for TaggerLangOptions {
             adds_final_g: false,
             ignore_emphasis: false,
             german: false,
+            has_paradigms: false,
             extra_tags: Vec::new(),
             retain_last: false,
         }

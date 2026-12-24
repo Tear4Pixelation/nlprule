@@ -206,6 +206,7 @@ pub fn compile(
         Default::default()
     };
 
+    let has_paradigms = tagger_lang_options.has_paradigms;
     info!("Creating tagger and morphological synthesizer.");
     let (tagger, synthesizer) = rayon::join(
         || {
@@ -232,6 +233,7 @@ pub fn compile(
                 synth_kind,
                 is_needed,
                 &compound_starts,
+                has_paradigms,
             )
         },
     );
@@ -289,6 +291,7 @@ pub fn compile(
                 synth_kind,
                 is_needed,
                 &compound_starts,
+                has_paradigms,
             );
         rules.synth = Some(Arc::new(synthesizer)).filter(|synthesizer| !synthesizer.is_empty());
     }
