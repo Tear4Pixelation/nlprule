@@ -366,10 +366,14 @@ fn build_filter_data(
     };
 
     // the spell checker, or for other languages only a list of words
-    let spelling_path = paths.speller_wordlist_path.with_file_name("spelling.json");
-    if let (Ok(settings), Ok(words)) =
-        (fs::read_to_string(&spelling_path), fs::read_to_string(spelling_path.with_extension("txt")))
-    {
+    let read_speller = |name: &str| {
+        let path = paths.speller_wordlist_path.with_file_name(name);
+        Some((fs::read_to_string(path.with_extension("json")).ok()?, fs::read_to_string(path.with_extension("txt")).ok()?))
+    };
+    if let Some((settings, stems)) = read_speller("hunspell") {
+        let hunspell = crate::rule::hunspell::HunspellRule::from_files(&settings, &stems);
+        data.hunspell = Some(hunspell.expect("hunspell.json is valid"));
+    } else if let Some((settings, words)) = read_speller("spelling") {
         let spelling = crate::rule::spelling::Spelling::from_files(&settings, &words);
         data.spelling = Some(spelling.expect("spelling.json is valid"));
     } else if paths.speller_wordlist_path.exists() {

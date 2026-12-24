@@ -31,6 +31,7 @@ import lxml.etree as ET
 import wordfreq
 
 import global_files
+import hunspell_dictionaries
 import replace_rules
 import spelling
 import variant_rules
@@ -795,6 +796,7 @@ def add_general_data(langs, lt_dir, out_root, java):
     run_script(python("variant_rules.py"), variant_rules.VARIANTS)
     run_script(python("replace_rules.py"), replace_rules.LANGUAGES)
     run_script(python("spelling.py"), spelling.LANGUAGES)
+    run_script(python("hunspell_dictionaries.py"), hunspell_dictionaries.LANGUAGES)
     classpath = os.pathsep.join([str(lt_dir / "languagetool.jar"), str(lt_dir), str(lt_dir / "libs" / "*")])
     for lang in langs:
         exporters = ["JavaRuleExporter"] * (lang not in GITHUB_ONLY) + ["TableRuleExporter"] * (lang in TABLE_LANGUAGES)

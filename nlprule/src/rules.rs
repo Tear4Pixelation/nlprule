@@ -382,6 +382,7 @@ impl Rules {
         // the LT server
         let spelling = self.filter_data.spelling.as_ref();
         let mut out = spelling.map_or(Vec::new(), |spelling| spelling.apply(sentence, self.synth.as_deref()));
+        out.extend(self.filter_data.hunspell.iter().flat_map(|hunspell| hunspell.apply(sentence)));
         out.extend(crate::builtins::morfologik_spelling(
             sentence,
             self.builtin_lang.as_deref(),

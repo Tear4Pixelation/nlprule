@@ -647,6 +647,8 @@ pub struct FilterData {
     pub speller: Option<SpellerDict>,
     /// The spell checker of the languages which use Morfologik, instead of `speller`
     pub(crate) spelling: Option<super::spelling::Spelling>,
+    /// The spell checker of the languages which use Hunspell, instead of `speller`
+    pub(crate) hunspell: Option<super::hunspell::HunspellRule>,
     pub multitoken: Option<MultitokenSuggester>,
     /// `wrong-form` (lowercased) -> `[(correct form, postag)]`
     pub confusion_pairs: Option<HashMap<String, Vec<(String, String)>>>,

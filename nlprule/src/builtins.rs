@@ -419,6 +419,7 @@ pub(crate) fn builtin_ids(
         out.push(spelling_config(lang.unwrap()).unwrap().id.to_string());
     }
     out.extend(filter_data.spelling.as_ref().map(|spelling| spelling.id().to_string()));
+    out.extend(filter_data.hunspell.as_ref().map(|hunspell| hunspell.id().to_string()));
     out.push("UPPERCASE_SENTENCE_START".to_string());
     if lang == Some("km") {
         out.push("KM_SPACE_BEFORE_CONJUNCTION".to_string());

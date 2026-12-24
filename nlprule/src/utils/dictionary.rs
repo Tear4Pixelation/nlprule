@@ -194,7 +194,7 @@ impl Inflections {
 }
 
 /// Decodes a number written by [encode_number].
-fn decode_number(bytes: &[u8]) -> u32 {
+pub(crate) fn decode_number(bytes: &[u8]) -> u32 {
     let number = bytes[1..]
         .iter()
         .fold(0, |number, byte| number << 8 | *byte as u32);
@@ -211,14 +211,14 @@ const TWO_BYTES: u8 = 192;
 const THREE_BYTES: u8 = 255;
 
 #[cfg(any(feature = "compile", test))]
-mod build {
+pub(crate) mod build {
     use super::*;
     use crate::utils::automaton::build::FastHashMap;
     use rayon::prelude::*;
     use std::{collections::HashSet, convert::TryFrom};
 
     /// Encodes a number, small ones as only one byte. No encoded number is the start of another one.
-    fn encode_number(number: u32) -> Vec<u8> {
+    pub(crate) fn encode_number(number: u32) -> Vec<u8> {
         let [_, high, middle, low] = number.to_be_bytes();
         if number < TWO_BYTES as u32 {
             vec![low]
