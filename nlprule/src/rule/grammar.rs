@@ -318,7 +318,13 @@ impl Match {
         graph: &MatchGraph,
         synth: Option<&MorphSynthesizer>,
     ) -> Vec<String> {
-        let token_text = graph.by_id(self.id).text(sentence).to_string();
+        let group = graph.by_id(self.id);
+        let mut token_text = group.text(sentence).to_string();
+        // the word itself has a straight apostrophe
+        let is_normalized = |token: &Token| token.chunks().iter().any(|chunk| chunk == "containsTypographicApostrophe");
+        if token_text.contains('’') && group.tokens(sentence).any(is_normalized) {
+            token_text = token_text.replace('’', "'");
+        }
 
         // the base text: a literal text, the static lemma or the token text
         let original = match (&self.text, &self.static_lemma) {
@@ -339,6 +345,11 @@ impl Match {
         if let Some(postag) = &self.postag {
             // EnglishSynthesizer's special determiner tags
             match postag {
+                PosTagSelector::Exact(tag) if tag == "_spell_number_" => {
+                    if let Some(words) = synth.and_then(|synth| synth.spell_number(&token_text)) {
+                        return vec![self.conversion.convert(&words, &original)];
+                    }
+                }
                 PosTagSelector::Exact(tag) if tag == "+DT" => {
                     let word = forms.first().cloned().unwrap_or_default();
                     return vec![
@@ -367,7 +378,7 @@ impl Match {
                             })
                             .collect();
                         for lemma in readings {
-                            for form in synth.synthesize_regex(&lemma, &re) {
+                            for form in sorted(synth.synthesize_regex(&lemma, &re)) {
                                 let prefixed = format!("the {}", form);
                                 if !out.contains(&prefixed) {
                                     out.push(prefixed);
@@ -396,7 +407,7 @@ impl Match {
                             })
                             .collect();
                         for lemma in readings {
-                            for form in synth.synthesize_regex(&lemma, &re) {
+                            for form in sorted(synth.synthesize_regex(&lemma, &re)) {
                                 let prefixed = avsan::suggest_a_or_an(&form);
                                 if !out.contains(&prefixed) {
                                     out.push(prefixed);
@@ -510,6 +521,11 @@ impl Match {
     fn has_conversion(&self) -> bool {
         !matches!(self.conversion, Conversion::Nop)
     }
+}
+
+fn sorted(mut forms: Vec<String>) -> Vec<String> {
+    forms.sort();
+    forms
 }
 
 /// Gets the text of the tokens skipped between the graph element `id` and the next element.
