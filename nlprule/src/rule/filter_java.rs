@@ -2701,7 +2701,13 @@ fn advanced_synthesizer(
         new_lemma
     };
 
-    if let Some(replace) = &postag_replace {
+    if postag_replace.as_deref() == Some("keepPronoun") {
+        // pt: the pronoun of the verb which gives the lemma
+        let mut original_parts = original_postag.split(':').skip(1);
+        if let (Some(pronoun), None) = (original_parts.next(), original_parts.next()) {
+            desired_postag = format!("{}:{}", desired_postag.split(':').next().unwrap_or_default(), pronoun);
+        }
+    } else if let Some(replace) = &postag_replace {
         desired_postag = composite_postag(
             &lemma_re,
             &postag_re,

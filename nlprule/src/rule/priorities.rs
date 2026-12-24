@@ -3,6 +3,9 @@
 //! Only the languages whose class overrides the map are listed; any id not
 //! found has priority 0.
 
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
 fn en_static(id: &str) -> Option<i32> {
     Some(match id {
         "I_E" => 10,
@@ -156,37 +159,6 @@ fn fr_static(id: &str) -> Option<i32> {
     })
 }
 
-fn es_static(id: &str) -> Option<i32> {
-    Some(match id {
-        "ES_SIMPLE_REPLACE_MULTIWORDS" | "LOS_MAPUCHE" | "TE_TILDE" | "DE_TILDE"
-        | "PLURAL_SEPARADO" | "PERSONAJES_FAMOSOS" => 50,
-        "NO_SEPARADO" | "PARTICIPIO_MS" | "VERBO_MODAL_INFINITIVO" | "EL_NO_TILDE" => 40,
-        "SE_CREO" => 35,
-        "DEGREE_CHAR" | "LO_LOS" | "ETCETERA" | "P_EJ" | "AGREEMENT_ADJ_NOUN_AREA" => 30,
-        "SE_CREO2" => 25,
-        "PRONOMBRE_SIN_VERBO" | "AGREEMENT_DET_ABREV" | "MUCHO_NF"
-        | "AGREEMENT_DET_NOUN_EXCEPTIONS" => 25,
-        "TYPOGRAPHY" | "PRIMER_PRIMERA" | "CONFUSION_ES_SE" => 20,
-        "AGREEMENT_DET_NOUN" => 15,
-        "HALLA_HAYA" | "VALLA_VAYA" | "SI_AFIRMACION" | "TE_TILDE2"
-        | "AGREEMENT_DET_ADJ" => 10,
-        "SEPARADO" => 1,
-        "ES_SPLIT_WORDS" | "U_NO" | "EL_TILDE" => -10,
-        "SINGLE_CHARACTER" | "TOO_LONG_PARAGRAPH" => -15,
-        "PREP_VERB" => -20,
-        "SUBJUNTIVO_FUTURO" | "SUBJUNTIVO_PASADO" | "SUBJUNTIVO_PASADO2"
-        | "AGREEMENT_ADJ_NOUN" | "AGREEMENT_PARTICLE_NOUN"
-        | "AGREEMENT_POSTPONED_ADJ" | "MULTI_ADJ" => -30,
-        "SUBJUNTIVO_INCORRECTO" | "COMMA_SINO" | "COMMA_SINO2" | "VOSEO" => -40,
-        "REPETITIONS_STYLE" => -50,
-        "MORFOLOGIK_RULE_ES" => -100,
-        "PHRASE_REPETITION" | "SPANISH_WORD_REPEAT_RULE" => -150,
-        "UPPERCASE_SENTENCE_START" => -200,
-        "ES_QUESTION_MARK" => -250,
-        _ => return None,
-    })
-}
-
 
 fn pt_static(id: &str) -> Option<i32> {
     Some(match id {
@@ -311,8 +283,63 @@ fn de_static(id: &str) -> Option<i32> {
     })
 }
 
-/// Port of `Language.getPriorityForId` for the languages we build.
-pub(crate) fn priority_for_id(lang: Option<&str>, id: &str) -> i32 {
+/// Priorities of the rules and categories of a language, written by `build/priorities.py`.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub(crate) struct Priorities {
+    ids: HashMap<String, i32>,
+    prefixes: Vec<(String, i32)>,
+}
+
+impl Priorities {
+    #[cfg(feature = "compile")]
+    pub(crate) fn from_lines(lines: &str) -> Self {
+        let mut priorities = Priorities::default();
+        for (id, priority) in lines.lines().filter_map(|line| line.split_once('\t')) {
+            let priority = priority.parse().expect("priority is a number");
+            match id.strip_suffix('*') {
+                Some(prefix) => priorities.prefixes.push((prefix.to_string(), priority)),
+                None => {
+                    priorities.ids.insert(id.to_string(), priority);
+                }
+            }
+        }
+        priorities
+    }
+
+    fn of_id(&self, id: &str) -> i32 {
+        let of_prefix = || self.prefixes.iter().find(|(prefix, _)| id.starts_with(prefix.as_str()));
+        match self.ids.get(id).copied().or_else(|| of_prefix().map(|(_, priority)| *priority)) {
+            Some(priority) => priority,
+            // `Language.getPriorityForId`
+            None if id == "TOO_LONG_SENTENCE" => -101,
+            None if id == "REPETITIONS_STYLE" => -55,
+            None if id.contains("STYLE") => -50,
+            None => 0,
+        }
+    }
+
+    /// Port of `Language.getRulePriority`, for the source of a suggestion (`<category>/<rule>/<number>`, or the id of a
+    /// rule which is implemented in code).
+    fn of_source(&self, source: &str) -> i32 {
+        let mut parts = source.split('/');
+        let (category, id) = (parts.next().unwrap_or(""), parts.next());
+        match (self.of_id(id.unwrap_or(category)), id) {
+            (0, Some(_)) => self.of_id(category),
+            (priority, _) => priority,
+        }
+    }
+
+    pub(crate) fn of(&self, language: Option<&str>, source: &str) -> i32 {
+        if self.ids.is_empty() {
+            priority_for_id(language, source)
+        } else {
+            self.of_source(source)
+        }
+    }
+}
+
+/// Port of `Language.getPriorityForId` for the languages without a list of priorities in the build directory.
+fn priority_for_id(lang: Option<&str>, id: &str) -> i32 {
     let lang = match lang {
         Some(l) => l,
         None => return 0,
@@ -356,7 +383,6 @@ pub(crate) fn priority_for_id(lang: Option<&str>, id: &str) -> i32 {
                 _ => fr_static(id).unwrap_or(0),
             }
         }
-        "es" => es_static(id).unwrap_or(0),
         "pl" => {
             // Polish.getPriorityForId: ZDANIA_ZLOZONE must not override more
             // important rules (e.g. UPPERCASE_SENTENCE_START at sentence start)
@@ -364,130 +390,6 @@ pub(crate) fn priority_for_id(lang: Option<&str>, id: &str) -> i32 {
             let rule_id = id.split('/').nth(1).unwrap_or(id);
             if rule_id == "ZDANIA_ZLOZONE" {
                 return -1;
-            }
-            0
-        }
-        "ca" => {
-            // Catalan.getPriorityForId (110 entries)
-            if matches!(id, "CONFUSIONS2" | "DEU_NI_DO"
-            ) {
-                return 80;
-            }
-            if matches!(id, "FER_LOGIN" | "L_OK"
-            ) {
-                return 70;
-            }
-            if matches!(id, "INCORRECT_EXPRESSIONS" | "PERSONATGES_FAMOSOS" | "CONEIXO_CONEC" | "COMETES_INCORRECTES" | "OFERTAR_OFERIR"
-            ) {
-                return 50;
-            }
-            if matches!(id, "DESDE_UN" | "MOTS_NO_SEPARATS" | "REPETEAD_ELEMENTS" | "ESPERANT_US_AGRADI" | "LO_NEUTRE" | "ESPAIS_SOBRANTS"
-            ) {
-                return 40;
-            }
-            if matches!(id, "ELA_GEMINADA" | "CONFUSIONS_PRONOMS_FEBLES" | "PRONOMS_FEBLES_TEMPS_VERBAL"
-            ) {
-                return 35;
-            }
-            if matches!(id, "CA_SPLIT_WORDS" | "ET_AL" | "PRONOMS_FEBLES_COLLOQUIALS" | "CONCORDANCES_CASOS_PARTICULARS" | "GERUNDI_PERD_T" | "CONFUSIONS"
-                | "PRONOMS_FEBLES_DARRERE_VERB" | "VERBS_NO_INCOATIUS" | "PUNT_LLETRA"
-            ) {
-                return 30;
-            }
-            if matches!(id, "REEMPRENDRE" | "INCORRECT_WORDS_IN_CONTEXT"
-            ) {
-                return 28;
-            }
-            if id == "PRONOMS_FEBLES_SOLTS2" {
-                return 26;
-            }
-            if matches!(id, "ES_UNKNOWN" | "HAVER_SENSE_HAC" | "HA_A" | "PASSAT_PERIFRASTIC"
-            ) {
-                return 25;
-            }
-            if matches!(id, "CONFUSIONS_ACCENT" | "CONFUSIO_PASSAT_INFINITIU" | "DIACRITICS" | "CAP_GENS" | "MOTS_SENSE_GUIONETS" | "ORDINALS"
-                | "SUPER" | "PRONOM_FEBLE_HI"
-            ) {
-                return 20;
-            }
-            if id == "HAVER_PARTICIPI_HAVER_IMPERSONAL" {
-                return 15;
-            }
-            if matches!(id, "CONCORDANCES_NUMERALS_DUES" | "FALTA_CONDICIONAL" | "ACCENTUATION_CHECK" | "CONCORDANCA_GRIS" | "A_PER" | "CONCORDANCES_NUMERALS"
-                | "COMMA_IJ" | "AVIS" | "CAP_ELS_CAP_ALS" | "CASING" | "DOS_ARTICLES" | "MOTS_GUIONET"
-                | "SELS_EN_VA" | "CONCORDANCES_NOUNS_PRIORITY" | "PREFIXOS_SENSE_GUIONET_EN_DICCIONARI" | "ZERO_O" | "URL"
-            ) {
-                return 10;
-            }
-            if matches!(id, "CONCORDANCES_DET_NOM" | "CONCORDANCES_DET_ADJ" | "CONCORDANCES_DET_POSSESSIU" | "PASSAR_SE" | "DET_GN" | "SPELLING"
-                | "APOSTROF_ANYS" | "VENIR_NO_REFLEXIU" | "DEUS_SEUS" | "SON_BONIC" | "ACCENTUACIO" | "L_NO_APOSTROFA"
-                | "L_D_N_NO_S_APOSTROFEN"
-            ) {
-                return 5;
-            }
-            if id == "CONTRACCIONS" {
-                return 0;
-            }
-            if id == "CASING_START" {
-                return -5;
-            }
-            if matches!(id, "CA_WORD_COHERENCY" | "CA_WORD_COHERENCY_VALENCIA" | "ARTICLE_TOPONIM_MIN" | "PEL_QUE" | "COMMA_LOCUTION" | "REGIONAL_VERBS"
-                | "PRONOMS_FEBLES_SOLTS" | "CONCORDANCA_PRONOMS_CATCHALL"
-            ) {
-                return -10;
-            }
-            if id == "AGREEMENT_POSTPONED_ADJ" {
-                return -15;
-            }
-            if matches!(id, "FALTA_COMA_FRASE_CONDICIONAL" | "ESPAIS_QUE_FALTEN_PUNTUACIO" | "VERBS_NOMSPROPIS"
-            ) {
-                return -20;
-            }
-            if id == "VERBS_PRONOMINALS" {
-                return -25;
-            }
-            if id == "PORTO_LLEGINT" {
-                return -30;
-            }
-            if id == "PORTA_UNA_HORA" {
-                return -40;
-            }
-            if matches!(id, "REPETITIONS_STYLE" | "MUNDAR"
-            ) {
-                return -50;
-            }
-            if id == "NOMBRES_ROMANS" {
-                return -90;
-            }
-            if matches!(id, "TASCAS_TASQUES" | "PREPOSICIONS_MINUSCULA" | "SUGGERIMENTS_LE"
-            ) {
-                return -97;
-            }
-            if id == "MORFOLOGIK_RULE_CA_ES" {
-                return -100;
-            }
-            if matches!(id, "EXIGEIX_ACCENTUACIO_VALENCIANA" | "APOSTROFACIO_MOT_DESCONEGUT"
-            ) {
-                return -120;
-            }
-            if matches!(id, "PHRASE_REPETITION" | "SUBSTANTIUS_JUNTS"
-            ) {
-                return -150;
-            }
-            if id == "REPETITION_ADJ_N_ADJ" {
-                return -155;
-            }
-            if matches!(id, "FALTA_ELEMENT_ENTRE_VERBS" | "PUNT_FINAL" | "PUNCTUATION_PARAGRAPH_END"
-            ) {
-                return -200;
-            }
-            if matches!(id, "CA_END_PARAGRAPH_PUNCTUATION" | "DICENDI_QUE"
-            ) {
-                return -250;
-            }
-            if matches!(id, "UPPERCASE_SENTENCE_START" | "MAJUSCULA_IMPROBABLE" | "ELA_GEMINADA_WIKI"
-            ) {
-                return -500;
             }
             0
         }
@@ -501,31 +403,6 @@ pub(crate) fn priority_for_id(lang: Option<&str>, id: &str) -> i32 {
                 "TOO_LONG_PARAGRAPH" => -15,
                 _ => 0,
             }
-        }
-        "pt" => {
-            if id.starts_with("MORFOLOGIK_RULE") {
-                return -50;
-            }
-            if id.starts_with("PT_SIMPLE_REPLACE_ORTHOGRAPHY") {
-                return -49;
-            }
-            if id.starts_with("AI_PT_GGEC_REPLACEMENT_ORTHOGRAPHY_SPELL")
-                || id.starts_with("PT_MULTITOKEN_SPELLING")
-            {
-                return -48;
-            }
-            if id.starts_with("AI_PT_GGEC_REPLACEMENT_OTHER") {
-                return -4;
-            }
-            if id.starts_with("ACENTUAÇÃO_VOGAL_ÊNCLISE")
-                || id.starts_with("AI_PT_HYDRA_LEO")
-            {
-                return -51;
-            }
-            if id.starts_with("COLOCACAO_PRONOMINAL_COM_ATRATOR") {
-                return -52;
-            }
-            pt_static(id).unwrap_or(0)
         }
         "de" => de_static(id).unwrap_or(0),
         "nl" => {

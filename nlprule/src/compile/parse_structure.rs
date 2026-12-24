@@ -510,22 +510,23 @@ fn parse_match(m: structure::Match, engine: &Engine, info: &mut BuildInfo) -> Re
         .parse::<usize>()
         .expect("no must be parsable as usize.");
 
+    let static_lemma = m.content.map(|x| x.to_string());
+    // LT treats the tag as a regex if there is a static lemma, whatever `postag_regexp` is
+    let postag_regexp = match &static_lemma {
+        Some(lemma) if !lemma.is_empty() => Some("yes"),
+        _ => m.postag_regex.as_deref(),
+    };
+
     let postag = if let Some(postag) = m.postag {
-        let is_regex = match m.postag_regex.as_deref() {
-            Some("yes") => true,
-            None | Some("no") => false,
-            x => panic!("unknown postag_regex value {:?}", x),
-        };
-        // the tag for a certain lemma is always a regex
-        if is_regex || m.content.is_some() {
-            Some(PosTagSelector::Regex {
+        match postag_regexp {
+            Some("yes") => Some(PosTagSelector::Regex {
                 regex: Regex::from_java_regex(&postag, true, true)?,
                 raw: postag.clone(),
                 replace: m.postag_replace.clone(),
                 sets_pos: m.setpos.as_deref() == Some("yes"),
-            })
-        } else {
-            Some(PosTagSelector::Exact(postag))
+            }),
+            None | Some("no") => Some(PosTagSelector::Exact(postag)),
+            x => panic!("unknown postag_regex value {:?}", x),
         }
     } else {
         None
@@ -565,7 +566,7 @@ fn parse_match(m: structure::Match, engine: &Engine, info: &mut BuildInfo) -> Re
             None => Conversion::Nop,
         },
         postag,
-        static_lemma: m.content.map(|x| x.to_string()),
+        static_lemma,
         text: m.text.map(|x| x.to_string()),
         regex_replacer,
         include_skipped,
@@ -639,9 +640,24 @@ fn parse_suggestion(
     Ok(Synthesizer {
         parts,
         suppresses_misspelled,
-        // use titlecase adjustment (i. e. make replacement title case if match is title case) if token rule
-        use_titlecase_adjust: matches!(engine, Engine::Token(_)),
+        case: match engine {
+            Engine::Token(_) => CaseSource::Words,
+            Engine::Text(_, _) => CaseSource::SentenceStart,
+        },
     })
+}
+
+/// Whether the case of the suggestions is up to their `<match>` elements: one of them converts it, and the first
+/// suggestion starts with one. Mirrors the negated `PatternRuleMatcher.matchPreservesCase`.
+fn keeps_case_of_matches(suggesters: &[Synthesizer]) -> bool {
+    let starts_with_match = suggesters
+        .first()
+        .map_or(false, |suggester| matches!(suggester.parts.first(), Some(SynthesizerPart::Match(_))));
+    starts_with_match
+        && suggesters.iter().flat_map(|suggester| &suggester.parts).any(|part| match part {
+            SynthesizerPart::Match(part) => part.has_conversion(),
+            SynthesizerPart::Text(_) => false,
+        })
 }
 
 fn get_last_id(parts: &[Part]) -> isize {
@@ -973,7 +989,7 @@ impl Rule {
         };
 
         let mut message_parts = Vec::new();
-        let mut suggesters = Vec::new();
+        let mut suggesters: Vec<Synthesizer> = Vec::new();
         let needs_correction = data.message.suppress_misspelled.as_deref() == Some("yes");
 
         for part in data.message.parts {
@@ -995,9 +1011,18 @@ impl Rule {
             }
         }
 
+        let keeps_case = keeps_case_of_matches(&suggesters);
+        let suggestions_in_message = suggesters.len();
+
         if let Some(suggestions) = data.suggestions {
             for suggestion in suggestions {
                 suggesters.push(parse_suggestion(suggestion, needs_correction, &engine, info)?);
+            }
+        }
+
+        if keeps_case || keeps_case_of_matches(&suggesters[suggestions_in_message..]) {
+            for suggester in &mut suggesters {
+                suggester.case = CaseSource::Matches;
             }
         }
 
@@ -1102,7 +1127,7 @@ impl Rule {
             message: Synthesizer {
                 suppresses_misspelled: false,
                 parts: message_parts,
-                use_titlecase_adjust: true,
+                case: CaseSource::SentenceStart,
             },
             url: data.url.map(|x| x.to_string()),
             short: data.short.map(|x| x.to_string()),

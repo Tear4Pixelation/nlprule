@@ -500,7 +500,7 @@ impl Match {
         // apply the case conversion using the original text as the sample
         forms = forms
             .into_iter()
-            .map(|form| self.conversion.convert(&form, &original))
+            .map(|form| self.conversion.convert(&form, self.text.as_ref().unwrap_or(&token_text)))
             .collect();
 
         // append skipped tokens if requested
@@ -518,7 +518,7 @@ impl Match {
         forms
     }
 
-    fn has_conversion(&self) -> bool {
+    pub(crate) fn has_conversion(&self) -> bool {
         !matches!(self.conversion, Conversion::Nop)
     }
 }
@@ -559,9 +559,20 @@ pub enum SynthesizerPart {
     Match(Box<Match>),
 }
 
+/// Where the case of the replacements comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CaseSource {
+    /// Only the case conversions of the matches in the suggestion.
+    Matches,
+    /// The replaced words.
+    Words,
+    /// Uppercase at the start of a sentence which starts with an uppercase letter (for regex rules).
+    SentenceStart,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Synthesizer {
-    pub(crate) use_titlecase_adjust: bool,
+    pub(crate) case: CaseSource,
     /// Whether corrections with words which the tagger does not know are left out (`suppress_misspelled`)
     pub(crate) suppresses_misspelled: bool,
     pub(crate) parts: Vec<SynthesizerPart>,
@@ -585,12 +596,18 @@ impl Synthesizer {
         synth: Option<&MorphSynthesizer>,
     ) -> Vec<String> {
         let mut outputs: Vec<String> = vec![String::new()];
+        // the space after a missing optional token at the start is dropped
+        let mut drops_space = false;
 
-        for part in &self.parts {
+        for (index, part) in self.parts.iter().enumerate() {
             match part {
                 SynthesizerPart::Text(t) => {
+                    let text = match t.strip_prefix(' ') {
+                        Some(rest) if std::mem::take(&mut drops_space) => rest,
+                        _ => t.as_str(),
+                    };
                     for output in outputs.iter_mut() {
-                        output.push_str(t);
+                        output.push_str(text);
                     }
                 }
                 SynthesizerPart::Match(m) => {
@@ -602,6 +619,25 @@ impl Synthesizer {
                     if forms.is_empty() {
                         return Vec::new();
                     }
+
+                    // like `PatternRuleMatcher.concatWithoutExtraSpace`
+                    if forms.len() == 1 && forms[0].is_empty() {
+                        let drops_space_before = match self.parts.get(index + 1) {
+                            None => true,
+                            Some(SynthesizerPart::Text(text)) => {
+                                text.starts_with(|c: char| c.is_whitespace() || ",:;.!?".contains(c))
+                            }
+                            Some(SynthesizerPart::Match(_)) => false,
+                        };
+                        for output in outputs.iter_mut() {
+                            if drops_space_before && output.ends_with(' ') {
+                                output.pop();
+                            }
+                        }
+                        drops_space = outputs.iter().all(|output| output.is_empty());
+                        continue;
+                    }
+                    drops_space = false;
 
                     let mut next: Vec<String> = Vec::with_capacity(outputs.len() * forms.len());
 
@@ -626,43 +662,66 @@ impl Synthesizer {
             // forms which could not be synthesized are in parentheses
             outputs.retain(|output| output.find('(').map_or(true, |start| !output[start..].contains(')')));
         }
+        let outputs = outputs.into_iter().map(|x| utils::normalize_whitespace(&x));
 
-        let starts_with_conversion = match &self.parts[..] {
-            [SynthesizerPart::Match(m), ..] => m.has_conversion(),
-            _ => false,
+        let start_span = graph.by_id(start).span.char().clone();
+        let is_at_start = || {
+            start_span.start == sentence.span().char().start && sentence.text().starts_with(char::is_uppercase)
         };
+        // the replaced part starts with the SENT_START token, then LT always takes the case of the first word
+        let includes_sentence_start = start_span == (0..0);
+        match self.case {
+            CaseSource::Matches if !includes_sentence_start => return outputs.collect(),
+            CaseSource::SentenceStart if is_at_start() => {
+                return outputs.map(|output| utils::apply_to_first(&output, |c| c.to_uppercase().collect())).collect()
+            }
+            CaseSource::SentenceStart => return outputs.collect(),
+            CaseSource::Matches | CaseSource::Words => {}
+        }
 
-        // if the suggestion does not start with a case conversion match, make it title case if:
-        // * at sentence start
-        // * the replaced text is title case
-        let make_uppercase = !starts_with_conversion
-            && graph.groups()[graph.get_index(start)..]
-                .iter()
-                .find_map(|x| x.tokens(sentence).next())
-                .map(|first_token| {
-                    (self.use_titlecase_adjust
-                        && first_token
-                            .word()
-                            .as_str()
-                            .chars()
-                            .next() // a word is expected to always have at least one char, but be defensive here
-                            .map_or(false, char::is_uppercase))
-                        || first_token.span().start() == sentence.span().start()
-                })
-                .unwrap_or(false);
-
-        let outputs: Vec<String> = outputs
-            .into_iter()
-            .map(|x| utils::normalize_whitespace(&x))
+        // the texts from the start of the replaced part to the end of the match
+        let words: Vec<&str> = graph.groups()[graph.get_index(start)..]
+            .iter()
+            .flat_map(|group| group.tokens(sentence))
+            .map(|token| token.word().as_str())
+            .filter(|word| !word.is_empty())
             .collect();
+        let first_word = words.first().copied().unwrap_or("");
 
-        if make_uppercase {
+        // Mirrors `PatternRuleMatcher.createRuleMatch` and the constructor of `RuleMatch`
+        if self.case == CaseSource::Words
+            && is_uppercase_text(&words)
+            && (first_word.replace('\'', "").chars().count() > 1 || words.len() > 1) {
+            let original = words.concat();
             outputs
-                .into_iter()
-                .map(|x| utils::apply_to_first(&x, |c| c.to_uppercase().collect()))
+                .map(|output| {
+                    let uppercase = output.to_uppercase();
+                    let is_mixed_word = is_mixed_case(&output) && !output.contains(' ');
+                    if is_mixed_word || uppercase.split_whitespace().collect::<String>() == original {
+                        output
+                    } else {
+                        uppercase
+                    }
+                })
                 .collect()
+        } else if first_word.starts_with(char::is_uppercase) {
+            outputs.map(|output| utils::apply_to_first(&output, |c| c.to_uppercase().collect())).collect()
         } else {
-            outputs
+            outputs.collect()
         }
     }
+}
+
+/// Whether there are no lowercase letters in the words, and at least one of them has letters.
+fn is_uppercase_text(words: &[&str]) -> bool {
+    !words.iter().any(|word| word.chars().any(char::is_lowercase))
+        && words.iter().any(|word| word.chars().any(char::is_alphabetic))
+}
+
+fn is_mixed_case(word: &str) -> bool {
+    let mut chars = word.chars();
+    let starts_uppercase = chars.next().map_or(false, char::is_uppercase);
+    let has_uppercase = |mut chars: std::str::Chars| chars.any(|c| c.is_alphabetic() && !c.is_lowercase());
+    let is_capitalized = starts_uppercase && !has_uppercase(chars);
+    word.chars().any(char::is_lowercase) && !is_capitalized && has_uppercase(word.chars())
 }

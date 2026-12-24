@@ -338,7 +338,7 @@ impl Rules {
         }
         let mut errors: HashMap<String, usize> = HashMap::new();
 
-        let rules: Vec<_> = rules
+        let rules: Vec<Rule> = rules
             .into_iter()
             .filter_map(|(rule, variant, is_main_file)| match rule {
                 Ok((rule_structure, group, category)) => {
@@ -409,6 +409,10 @@ impl Rules {
             })
             .collect();
 
+        // regex rules in a group with pattern rules are read with those
+        let ids: std::collections::HashSet<String> = rules.iter().map(|rule| rule.id.to_string()).collect();
+        regex_rules.retain(|rule| !ids.contains(&rule.source));
+
         if !errors.is_empty() {
             let mut errors: Vec<(String, usize)> = errors.into_iter().collect();
             errors.sort_by_key(|x| -(x.1 as i32));
@@ -433,6 +437,7 @@ impl Rules {
             exceptions: Default::default(),
             word_lists: Default::default(),
             tables: Default::default(),
+            priorities: Default::default(),
             index: Default::default(),
         }
     }
