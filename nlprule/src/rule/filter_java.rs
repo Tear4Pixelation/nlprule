@@ -5376,16 +5376,14 @@ fn postponed_adjective(
         let mut span = ctx.span.clone();
         let s = span.start();
         if s.char > 0 {
-            let text = ctx.sentence.text();
-            let bytes = text.as_bytes();
-            let mut byte = s.byte;
-            if byte > 0 {
-                byte -= 1;
-                while byte > 0 && !text.is_char_boundary(byte) {
-                    byte -= 1;
-                }
+            let offset = ctx.sentence.span().start();
+            let before = ctx.sentence.text().get(..s.byte.saturating_sub(offset.byte));
+            if let Some((byte, _)) = before.and_then(|text| text.char_indices().last()) {
+                span.set_start(crate::types::Position {
+                    byte: offset.byte + byte,
+                    char: s.char - 1,
+                });
             }
-            span.set_start(crate::types::Position { byte, char: s.char - 1 });
         }
         return Some(JavaOutcome {
             span,

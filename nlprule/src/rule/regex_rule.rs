@@ -47,7 +47,8 @@ pub enum ReplacePart {
 
 impl RegexRuleDef {
     /// Run the rule over a sentence text: one suggestion per regex match.
-    pub(crate) fn apply(&self, text: &str) -> Vec<Suggestion> {
+    /// `offset` is the position of the sentence in the checked text.
+    pub(crate) fn apply(&self, text: &str, offset: Position) -> Vec<Suggestion> {
         let mut out = Vec::new();
         for caps in self.regex.captures_iter(text) {
             let whole = match caps.get(0) {
@@ -103,7 +104,8 @@ impl RegexRuleDef {
                     byte: whole.end(),
                     char: char_start + whole.as_str().chars().count(),
                 },
-            );
+            )
+            .rshift(offset);
             out.push(Suggestion::new(
                 self.source.clone(),
                 self.message.clone(),

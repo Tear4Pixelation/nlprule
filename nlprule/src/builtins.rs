@@ -1530,7 +1530,6 @@ pub(crate) fn french_whitespace(sentence: &Sentence, lang: Option<&str>) -> Vec<
         return Vec::new();
     }
     let tokens: Vec<_> = sentence.iter().collect();
-    let text = sentence.text();
     let mut out = Vec::new();
     for i in 1..tokens.len() {
         let punct = tokens[i].word().as_str();
@@ -1553,7 +1552,6 @@ pub(crate) fn french_whitespace(sentence: &Sentence, lang: Option<&str>) -> Vec<
         {
             continue;
         }
-        let _ = text;
         let start = tokens[i - 1].span().start();
         let end = tokens[i].span().end();
         let replacement = format!("{}{}{}", prev_word, space, punct);
@@ -1599,16 +1597,11 @@ pub(crate) fn arabic_punct_whitespace(sentence: &Sentence, lang: Option<&str>) -
         return Vec::new();
     }
     let tokens: Vec<_> = sentence.iter().collect();
-    let text = sentence.text();
     let mut out = Vec::new();
     for i in 0..tokens.len().saturating_sub(1) {
         let bs = tokens[i].span().end().byte;
         let be = tokens[i + 1].span().start().byte;
-        let gap = if be > bs && be <= text.len() {
-            &text[bs..be]
-        } else {
-            ""
-        };
+        let gap = sentence.slice(bs, be);
         if gap.is_empty() || !gap.chars().all(char::is_whitespace) || gap.contains('\n') {
             continue;
         }
@@ -2002,7 +1995,6 @@ pub(crate) fn multiple_whitespace(sentence: &Sentence, lang: Option<&str>) -> Ve
     // the tokenizer does not emit whitespace tokens: runs of spaces live in
     // the gaps between consecutive tokens
     let tokens: Vec<_> = sentence.iter().collect();
-    let text = sentence.text();
     let mut out = Vec::new();
     for i in 0..tokens.len().saturating_sub(1) {
         let bs = tokens[i].span().end().byte;
@@ -2010,7 +2002,7 @@ pub(crate) fn multiple_whitespace(sentence: &Sentence, lang: Option<&str>) -> Ve
         if be <= bs {
             continue;
         }
-        let gap = &text[bs.min(text.len())..be.min(text.len())];
+        let gap = sentence.slice(bs, be);
         let spaces = gap.chars().filter(|c| *c == ' ').count();
         if spaces < 2 || !gap.chars().all(|c| c == ' ') {
             continue;
@@ -2041,16 +2033,11 @@ pub(crate) fn comma_parenthesis_whitespace(
         None => return Vec::new(),
     };
     let tokens: Vec<_> = sentence.iter().collect();
-    let text = sentence.text();
     let mut out = Vec::new();
     for i in 0..tokens.len().saturating_sub(1) {
         let bs = tokens[i].span().end().byte;
         let be = tokens[i + 1].span().start().byte;
-        let gap = if be > bs && be <= text.len() {
-            &text[bs..be]
-        } else {
-            ""
-        };
+        let gap = sentence.slice(bs, be);
         if gap.is_empty() || !gap.chars().all(char::is_whitespace) || gap.contains('\n') {
             continue;
         }

@@ -509,7 +509,7 @@ impl Rules {
             .regex_rules
             .iter()
             .filter(|rule| rule.enabled)
-            .flat_map(|rule| rule.apply(plain_sentence.text()))
+            .flat_map(|rule| rule.apply(plain_sentence.text(), plain_sentence.span().start()))
             .enumerate()
             .map(|(k, sugg)| (self.rules.len() + 1_000_000 + k, sugg))
         {
@@ -553,13 +553,7 @@ impl Rules {
         // built-in - wins, e.g. nl keeps IETS_KLEINS over GEURIGS_GURIGS).
         let suggestions: Vec<_> = output
             .into_iter()
-            .map(|(_, suggestion)| {
-                suggestion
-                    .span()
-                    .clone()
-                    .lshift(sentence.span().start());
-                suggestion
-            })
+            .map(|(_, suggestion)| suggestion)
             .collect();
 
         clean_overlapping(suggestions, self.builtin_lang.as_deref())

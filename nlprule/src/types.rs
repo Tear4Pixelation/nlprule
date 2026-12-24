@@ -225,6 +225,16 @@ impl<'t> Sentence<'t> {
         self.tokens.len()
     }
 
+    /// Gets the text in a byte range of the whole checked text, as given by the spans of the tokens. Empty if the
+    /// range is not inside of this sentence.
+    pub(crate) fn slice(&self, start: usize, end: usize) -> &'t str {
+        let offset = self.span.byte().start;
+        if start < offset || end < start {
+            return "";
+        }
+        self.text.get(start - offset..end - offset).unwrap_or("")
+    }
+
     /// Gets the tagger associated with this sentence.
     pub fn tagger(&self) -> &'t Tagger {
         self.tagger

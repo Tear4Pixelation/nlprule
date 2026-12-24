@@ -48,7 +48,14 @@ fn main() {
     for (i, line) in stdin.lock().lines().enumerate() {
         let text = line.unwrap();
         let mut hits: Vec<(String, usize, usize, String)> = Vec::new();
-        for suggestion in rules.suggest(&text, &tokenizer) {
+        // a panic must not hide the results of the remaining sentences
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rules.suggest(&text, &tokenizer)
+        }));
+        if result.is_err() {
+            hits.push(("PANIC".to_string(), 0, 0, String::new()));
+        }
+        for suggestion in result.unwrap_or_default() {
             // nlprule id format: CATEGORY/RULE_OR_GROUP/N -> LT id: RULE_OR_GROUP
             let id = suggestion
                 .source()
