@@ -1,6 +1,7 @@
 //! A dictionary-based tagger.
 
 use crate::{
+    tokenizer::ukrainian::UkrainianData,
     types::*,
     utils::dictionary::{Dictionary, Inflections},
 };
@@ -236,7 +237,7 @@ pub(crate) enum AddLower {
     Never,
 }
 
-struct RawTagIter<'a> {
+pub(crate) struct RawTagIter<'a> {
     tagger: &'a Tagger,
     readings: std::vec::IntoIter<(String, PosIdInt)>,
 }
@@ -306,7 +307,7 @@ const VERB_PREFIXES: &[&str] = &[
 pub struct TagIter<'a> {
     tagger: &'a Tagger,
     tag_iter: StrictTagIter<'a>,
-    prefix: Option<&'a str>,
+    prefix: Option<String>,
     /// A compound like "Hausbau" is no verb although its last part is one
     skip_verbs: bool,
 }
@@ -371,12 +372,14 @@ pub struct Tagger {
     #[serde(with = "tag_store_serde")]
     pub(crate) tag_store: BiMap<String, PosIdInt>,
     pub(crate) lang_options: TaggerLangOptions,
+    /// Only for Ukrainian
+    pub(crate) ukrainian: Option<Box<UkrainianData>>,
 }
 
 impl Tagger {
     /// Looks up the given word in the dictionary and returns
     /// corresponding [WordData].
-    fn get_raw(&self, word: &str) -> RawTagIter {
+    pub(crate) fn get_raw(&self, word: &str) -> RawTagIter {
         let readings: Vec<_> = self
             .readings
             .get(word)
@@ -534,7 +537,7 @@ impl Tagger {
     /// for substrings from left to right until tags are found or a minimum length reached.
     pub fn get_tags_with_options<'a>(
         &'a self,
-        word: &'a str,
+        word: &str,
         add_lower: Option<bool>,
         use_compound_split_heuristic: Option<bool>,
     ) -> TagIter<'a> {
@@ -594,7 +597,7 @@ impl Tagger {
                         tags = TagIter {
                             tagger: &self,
                             tag_iter: next_tags,
-                            prefix: Some(&word[..i]),
+                            prefix: Some(word[..i].to_string()),
                             skip_verbs: !is_verb_prefix,
                         };
                         break;
@@ -611,7 +614,7 @@ impl Tagger {
     ///
     /// # Arguments
     /// * `word`: The word to lookup data for.
-    pub fn get_tags<'a>(&'a self, word: &'a str) -> TagIter<'a> {
+    pub fn get_tags<'a>(&'a self, word: &str) -> TagIter<'a> {
         self.get_tags_with_options(word, None, None)
     }
 }

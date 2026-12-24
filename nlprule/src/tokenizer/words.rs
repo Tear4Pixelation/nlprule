@@ -4,7 +4,7 @@
 use super::tag::Tagger;
 use crate::utils::regex::Regex;
 use once_cell::sync::Lazy;
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 
 /// The characters which separate words in most languages. Each one is a token.
 const SEPARATORS: &str = "\u{0020}\u{00A0}\u{115f}\u{1160}\u{1680}\
@@ -192,6 +192,25 @@ fn add_compound(word: &str, tagger: &Tagger, tokens: &mut Vec<String>) {
         tokens.push(word.to_string());
     } else {
         tokens.extend(split_at_any(word, "-"));
+    }
+}
+
+/// The word without characters which LanguageTool ignores in this language: soft hyphens and accents.
+pub(super) fn clean<'t>(word: &'t str, language: &str) -> Cow<'t, str> {
+    let is_ignored = |char| match char {
+        '\u{AD}' | '\u{301}' => matches!(language, "be" | "ru" | "uk"),
+        '\u{300}' => matches!(language, "be" | "ru"),
+        _ => false,
+    };
+    let has_other_apostrophe = language == "uk" && word.contains(|char| matches!(char, '\u{2019}' | '\u{2BC}'));
+    if !has_other_apostrophe && !word.contains(is_ignored) || word.chars().all(is_ignored) || word == "\u{2019}" {
+        return word.into();
+    }
+    let word = word.replace(is_ignored, "");
+    if has_other_apostrophe {
+        word.replace(|char| matches!(char, '\u{2019}' | '\u{2BC}'), "'").into()
+    } else {
+        word.into()
     }
 }
 

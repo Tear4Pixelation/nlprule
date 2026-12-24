@@ -13,7 +13,8 @@ use std::{
 use crate::{
     rules::Rules,
     tokenizer::{
-        chunk::Chunker, multiword::MultiwordTagger, sentences::SentenceSplitter, tag::Tagger, Tokenizer,
+        chunk::Chunker, multiword::MultiwordTagger, sentences::SentenceSplitter, tag::Tagger,
+        ukrainian::UkrainianData, Tokenizer,
     },
 };
 use log::info;
@@ -38,6 +39,7 @@ struct BuildFilePaths {
     disambiguation_path: PathBuf,
     grammar_path: PathBuf,
     java_rules_path: PathBuf,
+    java_data_path: PathBuf,
     multiword_tag_path: PathBuf,
     global_multiword_path: PathBuf,
     common_words_path: PathBuf,
@@ -62,6 +64,7 @@ impl BuildFilePaths {
             disambiguation_path: p.join("disambiguation.xml"),
             grammar_path: p.join("grammar.xml"),
             java_rules_path: p.join("java_rules.xml"),
+            java_data_path: p.join("java"),
             multiword_tag_path: p.join("tags/multiwords.txt"),
             global_multiword_path: p.join("tags/spelling_global.txt"),
             common_words_path: p.join("common.txt"),
@@ -182,7 +185,10 @@ pub fn compile(
         },
         || crate::rule::synthesizer::from_dumps(&paths.synth_dump_path, &manual_synth_paths, synth_kind),
     );
-    let (tagger, words) = tagger?;
+    let (mut tagger, words) = tagger?;
+    if lang_code.trim() == "uk" {
+        tagger.ukrainian = Some(Box::new(UkrainianData::from_dir(&paths.java_data_path)?));
+    }
 
     let mut build_info = BuildInfo::new(Arc::new(tagger), words);
     build_info.set_lang(lang_code.clone());

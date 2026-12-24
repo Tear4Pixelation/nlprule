@@ -26,7 +26,7 @@ pub mod cjk;
 pub mod multiword;
 pub mod tag;
 pub(crate) mod sentences;
-mod ukrainian;
+pub(crate) mod ukrainian;
 mod words;
 
 use chunk::Chunker;
@@ -329,6 +329,7 @@ impl Tokenizer {
                 let char_start = sentence[..byte_start].chars().count();
 
                 let token_text = sentence[range].trim();
+                let word_text = words::clean(token_text, &self.lang_options.language);
 
                 let is_sentence_start = i == 0;
                 // LT JLanguageTool.analyzeText: `tokenArray[lastToken].setSentEnd()`
@@ -339,7 +340,7 @@ impl Tokenizer {
                 let mut tags: Vec<_> = self
                     .tagger
                     .get_tags_with_options(
-                        token_text,
+                        &word_text,
                         if is_sentence_start { Some(true) } else { None },
                         None,
                     )
@@ -384,8 +385,13 @@ impl Tokenizer {
                     }
                 }
 
+                if let Some(data) = &self.tagger.ukrainian {
+                    let is_known = !tags.is_empty();
+                    tags.extend(ukrainian::additional_readings(&word_text, is_known, data, &self.tagger));
+                }
+
                 IncompleteToken::new(
-                    Word::new(self.tagger.id_word(token_text.into()), tags),
+                    Word::new(self.tagger.id_word(word_text), tags),
                     Span::new(
                         byte_start..byte_start + token_text.len(),
                         char_start..char_start + token_text.chars().count(),
@@ -398,6 +404,10 @@ impl Tokenizer {
             .collect();
 
         let mut sentence = IncompleteSentence::new(tokens, sentence, &self.tagger);
+
+        if let Some(data) = &self.tagger.ukrainian {
+            ukrainian::disambiguate(&mut sentence, data);
+        }
 
         if let Some(chunker) = &self.chunker {
             chunker.apply(&mut sentence);

@@ -180,6 +180,7 @@ impl Tagger {
             word_ids: Default::default(),
             tag_store,
             lang_options,
+            ukrainian: None,
         };
         Ok((tagger, words))
     }

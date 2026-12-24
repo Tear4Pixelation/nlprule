@@ -221,7 +221,7 @@ static END: Lazy<Replacements> = Lazy::new(|| {
     ])
 });
 
-pub(super) fn split(original: &str) -> Vec<String> {
+pub(crate) fn split(original: &str) -> Vec<String> {
     static URL: Lazy<Regex> = Lazy::new(|| {
         regex("(?:(?:https?|ftp)://|www\\.)[^\\h\\v/$.?#),]+\\.[^\\h\\v),\">]*|(?:mailto:)?[\\p{L}0-9._-]+@[\\p{L}0-9_-]+(?:\\.[\\p{L}0-9_-]+)+(?i)")
     });
