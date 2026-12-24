@@ -513,7 +513,6 @@ fn spelling_config(lang: &str) -> Option<SpellingRuleConfig> {
             id: "MORFOLOGIK_RULE_NL_NL",
             latin_script: true,
         },
-        // de: unknown words are accepted when they decompose into known parts
         "de" => SpellingRuleConfig {
             id: "GERMAN_SPELLER_RULE",
             latin_script: true,
@@ -637,20 +636,6 @@ fn spelling_ignored(word: &str, config: &SpellingRuleConfig) -> bool {
     false
 }
 
-/// Whether each part of a German word with hyphens is known.
-fn german_parts_known(word: &str, speller: &crate::rule::filter_data::SpellerDict) -> bool {
-    let parts: Vec<&str> = word.split('-').collect();
-    // the first letter of any part can be in uppercase: "In-den-Tag-hinein-Leben"
-    parts.len() > 1
-        && parts.iter().all(|part| {
-            // single letters as in "E-Mail" and "x-beliebig"
-            part.chars().count() == 1
-                || part.chars().all(|char| char.is_ascii_digit())
-                || is_all_uppercase(part)
-                || speller.is_known(part.trim_end_matches('.'))
-        })
-}
-
 fn is_all_uppercase(word: &str) -> bool {
     word.chars().any(char::is_alphabetic) && !word.chars().any(char::is_lowercase)
 }
@@ -701,7 +686,9 @@ pub(crate) fn morfologik_spelling(
         None => return Vec::new(),
     };
     let config = match spelling_config(lang) {
-        Some(c) => c,
+        // see `rule::german::speller`
+        Some(c) if lang != "de" => c,
+        Some(_) => return Vec::new(),
         None => return Vec::new(),
     };
 
@@ -812,15 +799,6 @@ pub(crate) fn morfologik_spelling(
         let word = word.as_str();
         let prohibited = speller.is_prohibited(word);
         if speller.is_known(word) && !prohibited {
-            continue;
-        }
-        // GermanSpellerRule accepts unknown words that decompose into
-        // dictionary parts (compounds): hyphen segments, or a greedy
-        // left-longest split with >=2 known parts of >=3 chars each.
-        if config.id == "GERMAN_SPELLER_RULE"
-            && !prohibited
-            && (german_parts_known(word, speller) || idx == 0 && speller.is_known(&word.to_lowercase()))
-        {
             continue;
         }
         // default options of Morfologik's `Speller`, which the dictionaries for nl and pt disable

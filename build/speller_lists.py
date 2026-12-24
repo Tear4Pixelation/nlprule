@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """Creates the vocabulary of the spell checker from the data of LanguageTool.
 
-Writes `filters/speller.txt` (word, tab, frequency from 0 to 25) and `filters/prohibit.txt` (words which are wrong even
-if they look like a compound) to the build directory of each language.
+Writes `filters/speller.txt` (word, tab, frequency from 0 to 25), `filters/replacement_pairs.txt` (usual mistakes) and
+`filters/prohibit.txt` (words which are wrong even if they look like a compound) to the build directory of each language.
+
+For German, the words also have flags for compounds ("e": can be the last part, "l": from a list of LanguageTool, so other
+words can be attached, "s": known by jWordSplitter, which LanguageTool splits compounds with), and `filters/compounds.txt` has the first parts and other lists of the speller.
 
 Usage: speller_lists.py <LanguageTool directory> <directory of the build directories> <language>..."""
 import re
 import subprocess
 import sys
 import tempfile
+import zipfile
 from collections import defaultdict
 from pathlib import Path
 from zipfile import ZipFile
@@ -37,12 +41,22 @@ DICTIONARIES = {
 }
 
 # lists of additional words, in the directory of the language
-LISTS = ["added.txt", "spelling.txt", "ignore.txt"]
+LISTS = ["spelling.txt", "ignore.txt"]
 LISTS += [f"hunspell/{name}.txt" for name in ("spelling", "ignore", "spelling_custom", "spelling_merged")]
 PROHIBITED_LISTS = ["prohibit.txt", "hunspell/prohibit.txt", "hunspell/prohibit_custom.txt"]
 
 # German hunspell flags of stems which are not a word on their own
 GERMAN_PART_FLAGS = set("ohd")
+# files with words which can be attached to other words
+GERMAN_LISTS = [f"hunspell/{name}.txt" for name in ("spelling", "ignore", "spelling_custom")]
+# files with words of German compounds, and their names in `filters/compounds.txt`
+GERMAN_COMPOUND_LISTS = {
+    "words_infix_s.txt": "infix_s",
+    "verb_stems.txt": "verb_stems",
+    "verb_prefixes.txt": "verb_prefixes",
+    "other_prefixes.txt": "other_prefixes",
+    "alt_neu.csv": "old_spelling",
+}
 
 
 def expand_german(line, verb_forms):
@@ -90,6 +104,41 @@ def read_german_stems(path):
             yield word
 
 
+def read_german_parts(directory):
+    """The parts of compounds in the hunspell dictionary: first parts, middle parts, last parts and wrong words."""
+    suffixes = defaultdict(list)
+    for line in (directory / "de_DE.aff").read_text(encoding="utf-8").splitlines():
+        fields = line.split()
+        if len(fields) >= 5 and fields[0] == "SFX":
+            stripped, (added, _, flags) = fields[2].replace("0", ""), fields[3].partition("/")
+            suffixes[fields[1]].append((stripped, added.replace("0", ""), flags, re.compile(fields[4] + "$")))
+
+    starts, middles, ends, wrong = set(), set(), set(), set()
+    for line in (directory / "de_DE.dic").read_text(encoding="utf-8").splitlines()[1:]:
+        stem, _, stem_flags = line.split("\t")[0].strip().partition("/")
+        if not stem or stem.startswith("#"):
+            continue
+        if "d" in stem_flags:
+            wrong.add(stem)
+            continue
+        # "k" is a prefix without text
+        if "k" in stem_flags:
+            middles.add(stem)
+        forms = [] if "h" in stem_flags else [(stem, "")]
+        for flag in stem_flags:
+            for stripped, added, flags, condition in suffixes.get(flag, []):
+                if condition.search(stem) and stem.endswith(stripped) and not added.endswith("-"):
+                    forms.append((stem[: len(stem) - len(stripped)] + added, flags))
+        for form, flags in forms:
+            if "x" in flags:
+                starts.add(form)
+            if "y" in flags:
+                middles.add(form)
+            if not flags and "z" in stem_flags:
+                ends.add(form)
+    return starts, middles, ends, wrong
+
+
 def export_dictionary(lt_dir, name, work_dir):
     paths = {}
     for suffix in (".dict", ".info"):
@@ -119,13 +168,25 @@ def export_dictionary(lt_dir, name, work_dir):
             yield word, int(frequency)
 
 
+def read_replacement_pairs(path):
+    """Usual mistakes from the .info file of a dictionary, as wrong and right text."""
+    for line in path.read_text(encoding="utf-8").splitlines():
+        key, _, value = line.partition("=")
+        if key.strip() == "fsa.dict.speller.replacement-pairs":
+            for pair in value.split(","):
+                yield tuple(pair.split())
+
+
 def make_speller_lists(lt_dir, build_dir, language):
     resources = lt_dir / "org" / "languagetool" / "resource" / language
     frequencies = {}
+    replacement_pairs = {}
     with tempfile.TemporaryDirectory(dir=build_dir) as work_dir:
         for name in DICTIONARIES.get(language, []):
             for word, frequency in export_dictionary(lt_dir, name, Path(work_dir)):
                 frequencies[word] = max(frequency, frequencies.get(word, 0))
+            info = Path(work_dir) / (name.replace("/", "_") + ".info")
+            replacement_pairs.update(dict.fromkeys(read_replacement_pairs(info)))
 
     readings = build_dir / "tags" / "output.dump"
     verb_forms = defaultdict(set)
@@ -144,8 +205,26 @@ def make_speller_lists(lt_dir, build_dir, language):
 
     additional = [line for name in LISTS for line in read_lines(resources / name)]
     # "X-*" is only accepted in front of a hyphen
+    before_hyphen = {line[: -len("-*")] for line in additional if line.endswith("-*")}
     additional = [word for line in additional if not line.endswith("-*") for word in expand(line)]
+    flags = {}
+    wrong = set()
     if language == "de":
+        starts, middles, ends, wrong = read_german_parts(resources / "hunspell")
+        lists = {"starts": starts, "middles": middles, "before_hyphen": before_hyphen}
+        for name, list_name in GERMAN_COMPOUND_LISTS.items():
+            lists[list_name] = {line.split(";")[0].strip() for line in read_lines(resources / name)}
+        lines = [f"{name}\t{word}\n" for name, words in lists.items() for word in sorted(words)]
+        (build_dir / "filters" / "compounds.txt").write_text("".join(lines), encoding="utf-8")
+        flags = {word[0].upper() + word[1:]: "e" for word in ends}
+        listed = [line for name in GERMAN_LISTS for line in read_lines(resources / name) if not line.endswith("-*")]
+        for word in (word for line in listed for word in expand(line)):
+            flags[word] = flags.get(word, "").replace("l", "") + "l"
+        with zipfile.ZipFile(lt_dir / "libs" / "jwordsplitter.jar") as jar:
+            splitter_words = jar.read("de/danielnaber/jwordsplitter/wordsGerman.txt").decode("utf-8").split()
+        # nouns are lowercase there
+        for word in {form for word in splitter_words for form in (word, word[0].upper() + word[1:])}:
+            flags[word] = flags.get(word, "") + "s"
         additional += read_german_stems(resources / "hunspell" / "de_DE.dic")
         # the parts of words with hyphens are checked on their own
         frequencies = {
@@ -157,6 +236,8 @@ def make_speller_lists(lt_dir, build_dir, language):
     prohibited_lines = [line for name in PROHIBITED_LISTS for line in read_lines(resources / name)]
     patterns = [line for line in prohibited_lines if ".*" in line]
     prohibited = {word for line in prohibited_lines if ".*" not in line for word in expand(line)}
+    # these are only wrong if there is no list with them
+    prohibited |= wrong - set(additional)
     starts = tuple(line[: -len(".*")] for line in patterns if line.endswith(".*"))
     ends = tuple(line.partition("/")[0][len(".*") :] for line in patterns if line.startswith(".*"))
     words = sorted(
@@ -168,7 +249,11 @@ def make_speller_lists(lt_dir, build_dir, language):
     filters = build_dir / "filters"
     filters.mkdir(exist_ok=True)
     (filters / "speller.txt").write_text(
-        "".join(f"{word}\t{frequencies[word]}\n" for word in words), encoding="utf-8"
+        "".join(f"{word}\t{frequencies[word]}\t{flags.get(word, '')}".rstrip("\t") + "\n" for word in words),
+        encoding="utf-8",
+    )
+    (filters / "replacement_pairs.txt").write_text(
+        "".join("\t".join(pair) + "\n" for pair in replacement_pairs if len(pair) == 2), encoding="utf-8"
     )
     (filters / "prohibit.txt").write_text("".join(f"{line}\n" for line in sorted(prohibited) + patterns), encoding="utf-8")
     return f"{language}: {len(words)} words, {len(prohibited_lines)} prohibited"
