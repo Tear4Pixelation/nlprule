@@ -5,6 +5,7 @@ pub mod codec;
 pub(crate) mod dictionary;
 pub(crate) mod finite_regex;
 mod packed_automaton;
+mod paradigms;
 pub mod parallelism;
 pub mod regex;
 

@@ -14,7 +14,7 @@ use crate::{
     rules::Rules,
     tokenizer::{
         chunk::Chunker, multiword::MultiwordTagger, sentences::SentenceSplitter, tag::Tagger,
-        ukrainian::UkrainianData, Tokenizer,
+        esperanto::EsperantoWords, ukrainian::UkrainianData, Tokenizer,
     },
     utils::codec,
 };
@@ -172,6 +172,11 @@ pub fn compile(
     )?;
     let mut rule_tags = multiword_tagger.tags();
     rule_tags.extend(added_tags(&fs::read_to_string(&paths.disambiguation_path)?));
+    let esperanto = match lang_code.trim() {
+        "eo" => Some(EsperantoWords::from_dir(&paths.java_data_path)?),
+        _ => None,
+    };
+    rule_tags.extend(esperanto.iter().flat_map(|words| words.tags()));
 
     // the synthesizer is used to inflect lemmas in suggestions. It is built from the synth dictionary dump and the manual
     // addition / removal lists
@@ -181,6 +186,7 @@ pub fn compile(
         "en" => crate::rule::synthesizer::SynthesizerKind::English,
         "pl" => crate::rule::synthesizer::SynthesizerKind::Polish,
         "fr" => crate::rule::synthesizer::SynthesizerKind::French,
+        "ar" => crate::rule::synthesizer::SynthesizerKind::Arabic,
         _ => crate::rule::synthesizer::SynthesizerKind::Default,
     };
     let manual_synth_paths = [
@@ -201,6 +207,7 @@ pub fn compile(
         Default::default()
     };
 
+    let has_paradigms = tagger_lang_options.has_paradigms;
     info!("Creating tagger and morphological synthesizer.");
     let (tagger, synthesizer) = rayon::join(
         || {
@@ -227,10 +234,12 @@ pub fn compile(
                 synth_kind,
                 is_needed,
                 &compound_starts,
+                has_paradigms,
             )
         },
     );
     let (mut tagger, words) = tagger?;
+    tagger.esperanto = esperanto.map(Box::new);
     if lang_code.trim() == "uk" {
         tagger.ukrainian = Some(Box::new(UkrainianData::from_dir(&paths.java_data_path)?));
     }
@@ -283,6 +292,7 @@ pub fn compile(
                 synth_kind,
                 is_needed,
                 &compound_starts,
+                has_paradigms,
             );
         rules.synth = Some(Arc::new(synthesizer)).filter(|synthesizer| !synthesizer.is_empty());
     }
@@ -366,10 +376,14 @@ fn build_filter_data(
     };
 
     // the spell checker, or for other languages only a list of words
-    let spelling_path = paths.speller_wordlist_path.with_file_name("spelling.json");
-    if let (Ok(settings), Ok(words)) =
-        (fs::read_to_string(&spelling_path), fs::read_to_string(spelling_path.with_extension("txt")))
-    {
+    let read_speller = |name: &str| {
+        let path = paths.speller_wordlist_path.with_file_name(name);
+        Some((fs::read_to_string(path.with_extension("json")).ok()?, fs::read_to_string(path.with_extension("txt")).ok()?))
+    };
+    if let Some((settings, stems)) = read_speller("hunspell") {
+        let hunspell = crate::rule::hunspell::HunspellRule::from_files(&settings, &stems);
+        data.hunspell = Some(hunspell.expect("hunspell.json is valid"));
+    } else if let Some((settings, words)) = read_speller("spelling") {
         let spelling = crate::rule::spelling::Spelling::from_files(&settings, &words);
         data.spelling = Some(spelling.expect("spelling.json is valid"));
     } else if paths.speller_wordlist_path.exists() {

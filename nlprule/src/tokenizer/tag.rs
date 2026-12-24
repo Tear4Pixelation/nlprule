@@ -1,7 +1,7 @@
 //! A dictionary-based tagger.
 
 use crate::{
-    tokenizer::ukrainian::UkrainianData,
+    tokenizer::{esperanto::EsperantoWords, ukrainian::UkrainianData},
     types::*,
     utils::dictionary::{Dictionary, Inflections},
 };
@@ -202,6 +202,9 @@ pub(crate) struct TaggerLangOptions {
     /// Whether the readings depend on the capitals and the words around as in LT's `GermanTagger`.
     #[serde(default)]
     pub german: bool,
+    /// Whether the dictionary has so many forms of each lemma that it is stored as paradigms
+    #[serde(default)]
+    pub has_paradigms: bool,
 }
 
 impl Default for TaggerLangOptions {
@@ -213,6 +216,7 @@ impl Default for TaggerLangOptions {
             adds_final_g: false,
             ignore_emphasis: false,
             german: false,
+            has_paradigms: false,
             extra_tags: Vec::new(),
             retain_last: false,
         }
@@ -388,6 +392,8 @@ pub struct Tagger {
     pub(crate) lang_options: TaggerLangOptions,
     /// Only for Ukrainian
     pub(crate) ukrainian: Option<Box<UkrainianData>>,
+    /// Only for Esperanto, whose words are not in the dictionary
+    pub(crate) esperanto: Option<Box<EsperantoWords>>,
 }
 
 impl Tagger {
@@ -590,6 +596,12 @@ impl Tagger {
             skip_verbs: false,
         };
 
+        if let Some(words) = &self.esperanto {
+            let readings = words.readings(word).into_iter();
+            let readings: Vec<_> = readings.map(|(lemma, tag)| (lemma, self.id_tag(&tag).id())).collect();
+            tags.tag_iter.tag_iter.readings = readings.into_iter();
+            tags.tag_iter.lower_tag_iter = None;
+        }
         if self.lang_options.adds_final_g && tags.tag_iter.len() == 0 && word.to_lowercase().ends_with("in'") {
             let without_apostrophe = &word[..word.len() - 1];
             let is_uppercase = !word.chars().any(char::is_lowercase);

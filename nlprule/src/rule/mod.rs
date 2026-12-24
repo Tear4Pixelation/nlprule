@@ -21,6 +21,7 @@ mod english;
 pub(crate) mod engine;
 pub(crate) mod german;
 pub(crate) mod grammar;
+pub(crate) mod hunspell;
 pub mod id;
 pub(crate) mod index;
 pub(crate) mod post_filter;

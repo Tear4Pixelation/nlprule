@@ -1,6 +1,9 @@
 //! Dictionaries stored as [Automaton].
 
-use super::automaton::{build::Builder, Automaton, Node};
+use super::{
+    automaton::{build::Builder, Automaton, Node},
+    paradigms::Paradigms,
+};
 use serde::{Deserialize, Serialize};
 
 /// Separates the key from the value. Does not occur in keys.
@@ -104,6 +107,14 @@ pub(crate) struct Inflections {
     compound_starts: Dictionary,
     /// The tags which the last part of a compound can have.
     compound_tags: Vec<u16>,
+    paradigms: Option<(Paradigms, Direction)>,
+}
+
+/// What the words of [Inflections] are, and what is looked up for them
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) enum Direction {
+    LemmasToForms,
+    FormsToLemmas,
 }
 
 /// How to get from one string to another.
@@ -158,7 +169,7 @@ fn compound_forms(
 impl Inflections {
     /// Whether there are no words.
     pub fn is_empty(&self) -> bool {
-        self.words.is_empty()
+        self.words.is_empty() && self.paradigms.is_none()
     }
 
     /// Whether there is any form of the word.
@@ -168,7 +179,7 @@ impl Inflections {
 
     /// Whether the word itself is stored, so it is no compound of other words.
     pub fn is_stored(&self, word: &str) -> bool {
-        self.words.contains_key(word)
+        self.words.contains_key(word) || self.paradigms.is_some() && !self.get_stored(word).is_empty()
     }
 
     /// The forms of the word and their tags, in their original order.
@@ -186,15 +197,18 @@ impl Inflections {
     }
 
     fn get_stored(&self, word: &str) -> Vec<(String, u16)> {
-        let class = self.words.get(word).map_or(&[][..], |class| {
-            self.classes[decode_number(&class) as usize].as_slice()
-        });
+        let class = match (self.words.get(word), &self.paradigms) {
+            (Some(class), _) => &self.classes[decode_number(&class) as usize],
+            (None, Some((paradigms, Direction::LemmasToForms))) => return paradigms.forms(word),
+            (None, Some((paradigms, Direction::FormsToLemmas))) => return paradigms.lemmas(word),
+            (None, None) => return Vec::new(),
+        };
         class.iter().map(|(edit, tag)| (self.edits[*edit as usize].apply(word), *tag)).collect()
     }
 }
 
 /// Decodes a number written by [encode_number].
-fn decode_number(bytes: &[u8]) -> u32 {
+pub(crate) fn decode_number(bytes: &[u8]) -> u32 {
     let number = bytes[1..]
         .iter()
         .fold(0, |number, byte| number << 8 | *byte as u32);
@@ -211,14 +225,14 @@ const TWO_BYTES: u8 = 192;
 const THREE_BYTES: u8 = 255;
 
 #[cfg(any(feature = "compile", test))]
-mod build {
+pub(crate) mod build {
     use super::*;
     use crate::utils::automaton::build::FastHashMap;
     use rayon::prelude::*;
     use std::{collections::HashSet, convert::TryFrom};
 
     /// Encodes a number, small ones as only one byte. No encoded number is the start of another one.
-    fn encode_number(number: u32) -> Vec<u8> {
+    pub(crate) fn encode_number(number: u32) -> Vec<u8> {
         let [_, high, middle, low] = number.to_be_bytes();
         if number < TWO_BYTES as u32 {
             vec![low]
@@ -380,6 +394,30 @@ mod build {
                 inflections.classes.len(),
                 inflections.edits.len(),
             );
+            inflections
+        }
+
+        /// Like [Inflections::new], but stores [Paradigms] if they give the same forms in the same order.
+        pub fn with_paradigms(entries: &[(&str, &str, u16)], direction: Direction) -> Self {
+            let paradigms = Paradigms::new(entries.iter().map(|(word, form, tag)| match direction {
+                Direction::LemmasToForms => (*word, *form, *tag),
+                Direction::FormsToLemmas => (*form, *word, *tag),
+            }));
+            let words: Vec<_> = entries.chunk_by(|(word, _, _), (other, _, _)| word == other).collect();
+            let has_other_forms = |word: &&&[(&str, &str, u16)]| {
+                let forms = match direction {
+                    Direction::LemmasToForms => paradigms.forms(word[0].0),
+                    Direction::FormsToLemmas => paradigms.lemmas(word[0].0),
+                };
+                let forms = forms.iter().map(|(form, tag)| (form.as_str(), *tag));
+                !word.iter().map(|(_, form, tag)| (*form, *tag)).eq(forms)
+            };
+            let others: Vec<_> = words.par_iter().filter(has_other_forms).flat_map(|word| word.to_vec()).collect();
+            let inflections = Inflections {
+                paradigms: Some((paradigms, direction)),
+                ..Self::new(&others)
+            };
+            log::info!("{} of {} forms do not follow from paradigms.", others.len(), entries.len());
             inflections
         }
 

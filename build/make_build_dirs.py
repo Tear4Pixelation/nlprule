@@ -31,6 +31,7 @@ import lxml.etree as ET
 import wordfreq
 
 import global_files
+import hunspell_dictionaries
 import replace_rules
 import spelling
 import variant_rules
@@ -74,7 +75,7 @@ DICT_SOURCES = {
 GITHUB_ONLY = {"lt", "ml", "sr"}
 
 # languages whose word lists are checked by `rule/tables.rs`, see TableRuleExporter.java
-TABLE_LANGUAGES = {"de", "en"}
+TABLE_LANGUAGES = {"ar", "de", "en", "km", "sv"}
 
 # the default variant of a language, if some rules in Java are only in its variants
 DEFAULT_VARIANTS = {"de": "de-DE", "en": "en-US", "pt": "pt-BR"}
@@ -760,11 +761,16 @@ def make_build_dir(lang, lt_dir, out_root, java, classpath, keep_going):
 
     make_filter_data(lang, lt_dir, resource_dir, dist_rules, out_dir, java, classpath)
 
-    # lists which the Ukrainian tagger and disambiguation use in code
+    # lists which the taggers and disambiguation use in code
     if lang == "uk":
         (out_dir / "java").mkdir(exist_ok=True)
         for name in UKRAINIAN_LISTS:
             copyfile(resource_dir / f"{name}.txt", out_dir / "java" / f"{name}.txt")
+    if lang == "eo":
+        (out_dir / "java").mkdir(exist_ok=True)
+        copyfile(resource_dir / "manual-tagger.txt", out_dir / "java" / "manual-tagger.txt")
+        for name in ["verb-tr.txt", "verb-ntr.txt", "root-ant-at.txt"]:
+            copyfile(dist_rules / name, out_dir / "java" / name)
     # LanguageTool has a statistical chunker only for English
     if lang == "en":
         write_chunker(out_dir / "chunker.json", lt_dir)
@@ -795,6 +801,7 @@ def add_general_data(langs, lt_dir, out_root, java):
     run_script(python("variant_rules.py"), variant_rules.VARIANTS)
     run_script(python("replace_rules.py"), replace_rules.LANGUAGES)
     run_script(python("spelling.py"), spelling.LANGUAGES)
+    run_script(python("hunspell_dictionaries.py"), hunspell_dictionaries.LANGUAGES)
     classpath = os.pathsep.join([str(lt_dir / "languagetool.jar"), str(lt_dir), str(lt_dir / "libs" / "*")])
     for lang in langs:
         exporters = ["JavaRuleExporter"] * (lang not in GITHUB_ONLY) + ["TableRuleExporter"] * (lang in TABLE_LANGUAGES)
