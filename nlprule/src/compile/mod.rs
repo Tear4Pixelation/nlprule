@@ -40,6 +40,7 @@ struct BuildFilePaths {
     grammar_path: PathBuf,
     java_rules_path: PathBuf,
     multiword_tag_path: PathBuf,
+    global_multiword_path: PathBuf,
     common_words_path: PathBuf,
     regex_cache_path: PathBuf,
     srx_path: PathBuf,
@@ -64,6 +65,7 @@ impl BuildFilePaths {
             grammar_path: p.join("grammar.xml"),
             java_rules_path: p.join("java_rules.xml"),
             multiword_tag_path: p.join("tags/multiwords.txt"),
+            global_multiword_path: p.join("tags/spelling_global.txt"),
             common_words_path: p.join("common.txt"),
             regex_cache_path: p.join("regex_words.bin"),
             srx_path: p.join("segment.srx"),
@@ -147,6 +149,14 @@ pub fn compile(
             lang_code: lang_code.clone(),
         })?;
 
+    let multiword_tagger = MultiwordTagger::from_dumps(
+        &paths.multiword_tag_path,
+        &paths.global_multiword_path,
+        lang_code.trim(),
+    )?;
+    let mut rule_tags = multiword_tagger.tags();
+    rule_tags.extend(added_tags(&fs::read_to_string(&paths.disambiguation_path)?));
+
     info!("Creating tagger.");
     let (tagger, words) = Tagger::from_dumps(
         &paths.tag_paths,
@@ -155,6 +165,7 @@ pub fn compile(
         tagger_lang_options,
         // only the Polish dictionary has several tags in one entry, in the others "+" is a part of tags
         lang_code.trim() == "pl",
+        &rule_tags,
     )?;
 
     let mut hasher = DefaultHasher::default();
@@ -223,25 +234,12 @@ pub fn compile(
     } else {
         None
     };
-    let multiword_tagger = if paths.multiword_tag_path.exists() {
-        info!(
-            "{} exists. Building multiword tagger.",
-            paths.multiword_tag_path.display()
-        );
-        Some(MultiwordTagger::from_dump(
-            paths.multiword_tag_path,
-            &build_info,
-        )?)
-    } else {
-        None
-    };
-
     info!("Creating tokenizer.");
     let mut tokenizer = Tokenizer::from_xml(
         &paths.disambiguation_path,
         &mut build_info,
         chunker,
-        multiword_tagger,
+        Some(multiword_tagger).filter(|tagger| !tagger.is_empty()),
         SentenceSplitter::from_srx(&fs::read_to_string(&paths.srx_path)?, lang_code.trim())?,
         tokenizer_lang_options,
     )?;
@@ -270,6 +268,19 @@ pub fn compile(
     bincode::serialize_into(f, build_info.mut_regex_cache())?;
 
     Ok(())
+}
+
+/// The tags which the disambiguation rules give to words
+fn added_tags(disambiguation: &str) -> Vec<String> {
+    let regex = crate::utils::regex::Regex::new(r#"<wd\b[^>]*?\bpos="([^"]*)"|<disambig\s+postag="([^"]*)"\s*/?>"#.into());
+    regex
+        .captures_iter(disambiguation)
+        .filter_map(|captures| Some(captures.get(1).or_else(|| captures.get(2))?.as_str().trim().to_string()))
+        .map(|tag| {
+            tag.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&")
+        })
+        .filter(|tag| !tag.is_empty())
+        .collect()
 }
 
 /// Builds the [FilterData] (speller, multitoken table, confusion pairs,
