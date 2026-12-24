@@ -199,6 +199,9 @@ impl HunspellRule {
             index = found.end();
         }
 
+        // only the first one of overlapping matches is shown
+        let is_free =
+            |matches: &[Match], start: Position| matches.last().map_or(true, |last| last.end.byte <= start.byte);
         let mut matches: Vec<Match> = Vec::new();
         let mut previous_start = None;
         for (i, word) in words.iter().enumerate() {
@@ -224,11 +227,12 @@ impl HunspellRule {
                     if matches.last().map_or(false, |last| last.start == previous_start) {
                         matches.pop();
                     }
-                    matches.push(Match { start: previous_start, end, replacements: vec![replacement] });
+                    if is_free(&matches, previous_start) {
+                        matches.push(Match { start: previous_start, end, replacements: vec![replacement] });
+                    }
                 }
             }
-            // only the first one of overlapping matches is shown
-            if matches.last().map_or(true, |last| last.end.byte <= start.byte) {
+            if is_free(&matches, start) {
                 let word = if start.byte > word.start.byte { &text[1..] } else { text };
                 matches.push(Match { start, end, replacements: self.suggest(word) });
             }
