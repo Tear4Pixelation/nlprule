@@ -128,6 +128,8 @@ mod build {
 
     /// Converts the syntax which is different in Java.
     fn from_java(pattern: &str) -> String {
+        // `u` makes `i` work for all letters, which it always does here
+        let pattern = crate::compile::utils::normalize_classes(pattern).replace("(?iu)", "(?i)");
         let mut converted = String::new();
         let mut depth = 0;
         let mut chars = pattern.chars();

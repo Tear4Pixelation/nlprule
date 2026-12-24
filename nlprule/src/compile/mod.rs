@@ -4,7 +4,6 @@ use fs::File;
 use fs_err as fs;
 
 use std::{
-    hash::{Hash, Hasher},
     io::{self, BufReader, BufWriter},
     num::ParseIntError,
     path::{Path, PathBuf},
@@ -16,12 +15,11 @@ use crate::{
     tokenizer::{
         chunk::Chunker, multiword::MultiwordTagger, sentences::SentenceSplitter, tag::Tagger, Tokenizer,
     },
-    types::DefaultHasher,
     utils::codec,
 };
 use log::info;
 
-use self::parse_structure::{BuildInfo, RegexCache};
+use self::parse_structure::BuildInfo;
 use thiserror::Error;
 
 pub mod distill;
@@ -31,7 +29,8 @@ mod impls;
 /// Debug helper exposing failing rule XML.
 mod parse_structure;
 mod structure;
-mod utils;
+pub(crate) mod utils;
+mod word_list;
 
 /// Reads the models of OpenNLP (.json) or a chunker written by [write_chunker].
 pub fn read_chunker(path: &Path) -> Result<Chunker, Error> {
@@ -56,8 +55,8 @@ struct BuildFilePaths {
     grammar_path: PathBuf,
     java_rules_path: PathBuf,
     multiword_tag_path: PathBuf,
+    global_multiword_path: PathBuf,
     common_words_path: PathBuf,
-    regex_cache_path: PathBuf,
     srx_path: PathBuf,
     synth_dump_path: PathBuf,
     do_not_synthesize_path: PathBuf,
@@ -80,8 +79,8 @@ impl BuildFilePaths {
             grammar_path: p.join("grammar.xml"),
             java_rules_path: p.join("java_rules.xml"),
             multiword_tag_path: p.join("tags/multiwords.txt"),
+            global_multiword_path: p.join("tags/spelling_global.txt"),
             common_words_path: p.join("common.txt"),
-            regex_cache_path: p.join("regex_words.bin"),
             srx_path: p.join("segment.srx"),
             synth_dump_path: p.join("tags/synth.dump"),
             do_not_synthesize_path: p.join("tags/do-not-synthesize.txt"),
@@ -134,13 +133,13 @@ pub fn compile(
 ) -> Result<(), Error> {
     let paths = BuildFilePaths::new(&build_dir);
 
-    let lang_code = fs::read_to_string(paths.lang_code_path)?;
+    let lang_code = fs::read_to_string(&paths.lang_code_path)?;
 
     info!(
         "Reading common words from {}.",
         paths.common_words_path.display()
     );
-    let common_words = fs::read_to_string(paths.common_words_path)?
+    let common_words = fs::read_to_string(&paths.common_words_path)?
         .lines()
         .map(|x| x.to_string())
         .collect();
@@ -163,62 +162,49 @@ pub fn compile(
             lang_code: lang_code.clone(),
         })?;
 
-    info!("Creating tagger.");
-    let (tagger, words) = Tagger::from_dumps(
-        &paths.tag_paths,
-        &paths.tag_remove_paths,
-        &common_words,
-        tagger_lang_options,
-        // only the Polish dictionary has several tags in one entry, in the others "+" is a part of tags
-        lang_code.trim() == "pl",
+    let multiword_tagger = MultiwordTagger::from_dumps(
+        &paths.multiword_tag_path,
+        &paths.global_multiword_path,
+        lang_code.trim(),
     )?;
+    let mut rule_tags = multiword_tagger.tags();
+    rule_tags.extend(added_tags(&fs::read_to_string(&paths.disambiguation_path)?));
 
-    let mut hasher = DefaultHasher::default();
-    words.hash(&mut hasher);
-    let word_store_hash = hasher.finish();
-
-    let regex_cache = if let Ok(file) = File::open(&paths.regex_cache_path) {
-        let cache: RegexCache = bincode::deserialize_from(BufReader::new(file))?;
-        if *cache.word_hash() == word_store_hash {
-            info!(
-                "Regex cache at {} is valid.",
-                paths.regex_cache_path.display()
-            );
-            cache
-        } else {
-            info!("Regex cache was provided but is not valid. Rebuilding.");
-            RegexCache::new(word_store_hash)
-        }
-    } else {
-        info!(
-            "No regex cache provided. Building and writing to {}.",
-            paths.regex_cache_path.display()
-        );
-        RegexCache::new(word_store_hash)
-    };
-
-    let mut build_info = BuildInfo::new(Arc::new(tagger), words, regex_cache);
-    build_info.set_lang(lang_code.clone());
-
-    // auxiliary data for the ported Java rule filters
-    let filter_data = build_filter_data(&BuildFilePaths::new(&build_dir), lang_code.trim());
-
-    // build the morphological synthesizer (used to inflect lemmas in suggestions)
-    // from the synth dictionary dump and the manual addition / removal lists
+    // the synthesizer is used to inflect lemmas in suggestions. It is built from the synth dictionary dump and the manual
+    // addition / removal lists
     let synth_kind = match lang_code.trim() {
         "de" => crate::rule::synthesizer::SynthesizerKind::German,
         "ca" => crate::rule::synthesizer::SynthesizerKind::Catalan,
         _ => crate::rule::synthesizer::SynthesizerKind::Default,
     };
-    let synthesizer = crate::rule::synthesizer::from_dumps(
-        &paths.synth_dump_path,
-        &[
-            paths.tag_paths[1].clone(),
-            paths.tag_remove_paths[0].clone(),
-            paths.do_not_synthesize_path.clone(),
-        ],
-        synth_kind,
+    let manual_synth_paths = [
+        paths.tag_paths[1].clone(),
+        paths.tag_remove_paths[0].clone(),
+        paths.do_not_synthesize_path.clone(),
+    ];
+
+    info!("Creating tagger and morphological synthesizer.");
+    let (tagger, synthesizer) = rayon::join(
+        || {
+            Tagger::from_dumps(
+                &paths.tag_paths,
+                &paths.tag_remove_paths,
+                &common_words,
+                tagger_lang_options,
+                // only the Polish dictionary has several tags in one entry, in the others "+" is a part of tags
+                lang_code.trim() == "pl",
+                &rule_tags,
+            )
+        },
+        || crate::rule::synthesizer::from_dumps(&paths.synth_dump_path, &manual_synth_paths, synth_kind),
     );
+    let (tagger, words) = tagger?;
+
+    let mut build_info = BuildInfo::new(Arc::new(tagger), words);
+    build_info.set_lang(lang_code.clone());
+
+    // auxiliary data for the ported Java rule filters
+    let filter_data = build_filter_data(&BuildFilePaths::new(&build_dir), lang_code.trim());
 
     if synthesizer.is_empty() {
         info!(
@@ -241,25 +227,12 @@ pub fn compile(
     } else {
         None
     };
-    let multiword_tagger = if paths.multiword_tag_path.exists() {
-        info!(
-            "{} exists. Building multiword tagger.",
-            paths.multiword_tag_path.display()
-        );
-        Some(MultiwordTagger::from_dump(
-            paths.multiword_tag_path,
-            &build_info,
-        )?)
-    } else {
-        None
-    };
-
     info!("Creating tokenizer.");
     let mut tokenizer = Tokenizer::from_xml(
         &paths.disambiguation_path,
         &mut build_info,
         chunker,
-        multiword_tagger,
+        Some(multiword_tagger).filter(|tagger| !tagger.is_empty()),
         SentenceSplitter::from_srx(&fs::read_to_string(&paths.srx_path)?, lang_code.trim())?,
         tokenizer_lang_options,
     )?;
@@ -270,6 +243,16 @@ pub fn compile(
         rules.read_exceptions(&paths.java_rules_path, &mut build_info);
         let word_lists = paths.java_rules_path.with_file_name("java_lists.txt");
         rules.read_word_lists(&fs::read_to_string(word_lists)?);
+        // the parts of compounds are part of the speller
+        let compounds = fs::read_to_string(paths.speller_wordlist_path.with_file_name("compounds.txt"))?;
+        let is_part = |line: &str| line.starts_with("starts\t") || line.starts_with("middles\t");
+        rules.read_word_lists(&compounds.lines().filter(|line| !is_part(line)).collect::<Vec<_>>().join("\n"));
+        let words = paths.speller_wordlist_path.with_file_name("speller_words.txt");
+        rules.read_word_lists(&fs::read_to_string(words)?);
+    }
+    let replace_rules_path = paths.grammar_path.with_file_name("replace_rules.json");
+    if replace_rules_path.exists() {
+        rules.replace_rules = crate::rule::replace::from_json(&fs::read_to_string(replace_rules_path)?)?;
     }
     let tables_path = paths.java_rules_path.with_file_name("java_tables.txt");
     if tables_path.exists() {
@@ -292,11 +275,20 @@ pub fn compile(
     tokenizer.set_tagger(Arc::new(tagger));
     tokenizer.to_writer(tokenizer_dest)?;
 
-    // we need to write the regex cache after building the rules, otherwise it isn't fully populated
-    let f = BufWriter::new(File::create(&paths.regex_cache_path)?);
-    bincode::serialize_into(f, build_info.mut_regex_cache())?;
-
     Ok(())
+}
+
+/// The tags which the disambiguation rules give to words
+fn added_tags(disambiguation: &str) -> Vec<String> {
+    let regex = crate::utils::regex::Regex::new(r#"<wd\b[^>]*?\bpos="([^"]*)"|<disambig\s+postag="([^"]*)"\s*/?>"#.into());
+    regex
+        .captures_iter(disambiguation)
+        .filter_map(|captures| Some(captures.get(1).or_else(|| captures.get(2))?.as_str().trim().to_string()))
+        .map(|tag| {
+            tag.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&")
+        })
+        .filter(|tag| !tag.is_empty())
+        .collect()
 }
 
 /// Builds the [FilterData] (speller, multitoken table, confusion pairs,
@@ -305,7 +297,10 @@ fn build_filter_data(
     paths: &BuildFilePaths,
     lang_code: &str,
 ) -> crate::rule::filter_data::FilterData {
-    use crate::rule::filter_data::*;
+    use crate::rule::{
+        compound::{MIDDLE, START},
+        filter_data::*,
+    };
     use std::collections::HashMap;
 
     let mut data = FilterData {
@@ -316,14 +311,33 @@ fn build_filter_data(
     // speller word list -> FST
     if paths.speller_wordlist_path.exists() {
         let text = fs::read_to_string(&paths.speller_wordlist_path).unwrap_or_default();
-        // word, tab, frequency (0..=25 like in Morfologik)
+        let read = |name: &str| {
+            fs::read_to_string(paths.speller_wordlist_path.with_file_name(name)).unwrap_or_default()
+        };
+        // word, frequency (0..=25 like in Morfologik), flags for compounds
         let words = text.lines().filter_map(|line| {
-            let (word, frequency) = line.split_once('\t')?;
-            Some((word, frequency.parse().ok()?))
+            let mut fields = line.split('\t');
+            let (word, frequency) = (fields.next()?, fields.next()?.parse().ok()?);
+            let flags = fields.next().unwrap_or_default().chars().map(|flag| match flag {
+                'e' => COMPOUND_END,
+                'l' => LISTED,
+                's' => SPLIT_PART,
+                _ => panic!("unknown flag of {}", word),
+            });
+            Some((word, frequency, flags.fold(0, |all, flag| all | flag)))
         });
-        let mut speller = SpellerDict::new(words, lang_code == "de");
-        let prohibited = fs::read_to_string(paths.speller_wordlist_path.with_file_name("prohibit.txt"));
-        speller.prohibit(prohibited.unwrap_or_default().lines());
+        let mut compound_parts: HashMap<String, u8> = HashMap::new();
+        for (list, part) in read("compounds.txt").lines().filter_map(|line| line.split_once('\t')) {
+            match list {
+                "starts" => *compound_parts.entry(part.to_lowercase()).or_default() |= START,
+                "middles" => *compound_parts.entry(part.to_lowercase()).or_default() |= MIDDLE,
+                _ => {}
+            }
+        }
+        let mut speller = SpellerDict::new(words, &compound_parts);
+        speller.set_replacement_pairs(&read("replacement_pairs.txt"));
+        speller.set_corrections(&read("corrections.txt"));
+        speller.prohibit(read("prohibit.txt").lines());
         data.speller = Some(speller);
     }
 

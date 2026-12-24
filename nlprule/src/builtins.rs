@@ -372,7 +372,7 @@ const NO_REPEAT_LANGS: &[&str] = &["ast", "crh", "da", "ja", "km", "ta", "tl", "
 /// case-pair exceptions.
 pub(crate) fn word_repeat(sentence: &Sentence, lang: Option<&str>) -> Vec<Suggestion> {
     let lang = match lang {
-        Some(l) if !NO_REPEAT_LANGS.contains(&l) => l,
+        Some(l) if !NO_REPEAT_LANGS.contains(&l) && !crate::rule::text::is_supported(lang) => l,
         _ => return Vec::new(),
     };
     let tokens: Vec<_> = sentence.iter().collect();
@@ -388,10 +388,6 @@ pub(crate) fn word_repeat(sentence: &Sentence, lang: Option<&str>) -> Vec<Sugges
             continue;
         }
         if !ta.chars().all(char::is_alphabetic) || !ta.eq_ignore_ascii_case(tb) {
-            continue;
-        }
-        if lang == "en" && ta == tb {
-            // EnglishWordRepeatRule: only case-different repetitions
             continue;
         }
         // GermanWordRepeatRule.ignore: case-specific exceptions
@@ -426,7 +422,11 @@ pub(crate) fn builtin_ids(
     if lang == Some("km") {
         out.push("KM_SPACE_BEFORE_CONJUNCTION".to_string());
     }
-    out.push(repeat_rule_id(lang).to_string());
+    if crate::rule::text::is_supported(lang) {
+        out.extend(crate::rule::text::ids(lang).into_iter().map(String::from));
+    } else {
+        out.push(repeat_rule_id(lang).to_string());
+    }
     for id in text_family_ids(lang) {
         out.push(id.to_string());
     }
@@ -467,9 +467,6 @@ pub(crate) fn text_family_ids(lang: Option<&str>) -> Vec<&'static str> {
             }
         }
     }
-    if lang == "en" {
-        out.push("EN_A_VS_AN");
-    }
     if lang == "ar" {
         out.push("ARABIC_QM_WHITESPACE");
         out.push("ARABIC_SC_WHITESPACE");
@@ -488,12 +485,6 @@ pub(crate) fn text_family_ids(lang: Option<&str>) -> Vec<&'static str> {
     }
     if lang == "br" {
         out.push("BR_TOPO");
-    }
-    if lang == "es" {
-        out.push("ES_QUESTION_MARK");
-    }
-    if lang == "fr" {
-        out.push("FRENCH_WHITESPACE");
     }
     out
 }
@@ -516,7 +507,6 @@ fn spelling_config(lang: &str) -> Option<SpellingRuleConfig> {
             id: "MORFOLOGIK_RULE_NL_NL",
             latin_script: true,
         },
-        // de: unknown words are accepted when they decompose into known parts
         "de" => SpellingRuleConfig {
             id: "GERMAN_SPELLER_RULE",
             latin_script: true,
@@ -704,7 +694,9 @@ pub(crate) fn morfologik_spelling(
         None => return Vec::new(),
     };
     let config = match spelling_config(lang) {
-        Some(c) => c,
+        // see `rule::german::speller`
+        Some(c) if lang != "de" => c,
+        Some(_) => return Vec::new(),
         None => return Vec::new(),
     };
 
@@ -817,15 +809,6 @@ pub(crate) fn morfologik_spelling(
         if speller.is_known(word) && !prohibited {
             continue;
         }
-        // GermanSpellerRule accepts unknown words that decompose into
-        // dictionary parts (compounds): hyphen segments, or a greedy
-        // left-longest split with >=2 known parts of >=3 chars each.
-        if config.id == "GERMAN_SPELLER_RULE"
-            && !prohibited
-            && (parts_known(word, speller) || idx == 0 && speller.is_known(&word.to_lowercase()))
-        {
-            continue;
-        }
         // default options of Morfologik's `Speller`, which the dictionaries for nl and pt disable
         if !prohibited
             && !matches!(lang, "nl" | "pt")
@@ -899,44 +882,6 @@ pub(crate) fn morfologik_spelling(
 /// LT `DoublePunctuationRule`: two consecutive equal punctuation marks
 /// ("..", ",,"). "..." (ellipsis) and numeric contexts are allowed; fr also
 /// allows "..," "?.." "!..".
-/// LT `SpanishQuestionMarkDeletionRule`-family behavior (id
-/// `ES_QUESTION_MARK`): a question/exclamation sentence must open with
-/// ¿/¡. Flags the first word with a `¿`/`¡`-prefixed suggestion.
-pub(crate) fn es_question_mark(sentence: &Sentence, lang: Option<&str>) -> Vec<Suggestion> {
-    if lang != Some("es") {
-        return Vec::new();
-    }
-    let tokens: Vec<_> = sentence.iter().collect();
-    if tokens.is_empty() {
-        return Vec::new();
-    }
-    let last = tokens[tokens.len() - 1].word().as_str();
-    let opener = if last.ends_with('?') {
-        '\u{bf}' // ¿
-    } else if last.ends_with('!') {
-        '\u{a1}' // ¡
-    } else {
-        return Vec::new();
-    };
-    let first = tokens[0].word().as_str();
-    if first.starts_with('\u{bf}') || first.starts_with('\u{a1}') {
-        return Vec::new();
-    }
-    // numbers and non-words at sentence start: LT's rule needs a word
-    if !first.chars().next().map_or(false, |c| c.is_alphabetic()) {
-        return Vec::new();
-    }
-    let start = tokens[0].span().start();
-    let end = tokens[0].span().end();
-    let replacement = format!("{}{}", opener, first);
-    vec![Suggestion::new(
-        "ES_QUESTION_MARK".to_string(),
-        "Falta el signo de apertura.".to_string(),
-        Span::new(start.byte..end.byte, start.char..end.char),
-        vec![replacement],
-    )]
-}
-
 /// LT `RussianVerbConjugationRule` (id `RU_VERB_CONJUGATION`):
 /// pronoun + present-tense verb with mismatched person ("Он работаю").
 /// Span covers pronoun+verb like LT's. Bounded: verb endings map to a
@@ -1177,73 +1122,6 @@ pub(crate) fn arabic_diacritics(sentence: &Sentence, lang: Option<&str>) -> Vec<
     out
 }
 
-/// LT `FrenchQuestionWhitespaceRule` family (id `FRENCH_WHITESPACE`):
-/// French punctuation !, ?, ;, : must be preceded by a (narrow)
-/// non-breaking space. Fires when there is NO space at all; the
-/// suggestion inserts U+202F before !/?/; and U+00A0 before `:`.
-pub(crate) fn french_whitespace(sentence: &Sentence, lang: Option<&str>) -> Vec<Suggestion> {
-    if lang != Some("fr") {
-        return Vec::new();
-    }
-    let tokens: Vec<_> = sentence.iter().collect();
-    let mut out = Vec::new();
-    for i in 1..tokens.len() {
-        let punct = tokens[i].word().as_str();
-        let space = match punct {
-            "!" | "?" | ";" => '\u{202f}',
-            ":" | "\u{bb}" => '\u{a0}',
-            _ => continue,
-        };
-        // only fire when the punctuation is glued to the previous word
-        let bs_prev_end = tokens[i - 1].span().end().byte;
-        let bs_start = tokens[i].span().start().byte;
-        if bs_start != bs_prev_end {
-            continue;
-        }
-        let prev_word = tokens[i - 1].word().as_str();
-        // sentence-start punctuation and numbers ("10:30") are excluded
-        if prev_word.is_empty()
-            || prev_word.chars().any(|c| c.is_ascii_digit())
-            || punct == ":" && prev_word.chars().all(|c| !c.is_alphabetic())
-        {
-            continue;
-        }
-        let start = tokens[i - 1].span().start();
-        let end = tokens[i].span().end();
-        let replacement = format!("{}{}{}", prev_word, space, punct);
-        out.push(Suggestion::new(
-            "FRENCH_WHITESPACE".to_string(),
-            "Espace insécable devant la ponctuation.".to_string(),
-            Span::new(start.byte..end.byte, start.char..end.char),
-            vec![replacement],
-        ));
-    }
-    // opening guillemet « glued to the following word: insert U+00A0 after
-    for i in 0..tokens.len().saturating_sub(1) {
-        if tokens[i].word().as_str() != "\u{ab}" {
-            continue;
-        }
-        let glued = tokens[i + 1].span().start().byte == tokens[i].span().end().byte;
-        if !glued {
-            continue;
-        }
-        let next_word = tokens[i + 1].word().as_str();
-        if next_word.is_empty() || next_word.chars().any(|c| c.is_ascii_digit()) {
-            continue;
-        }
-        let start = tokens[i].span().start();
-        let end = tokens[i + 1].span().end();
-        let replacement = format!("\u{ab}\u{a0}{}", next_word);
-        out.push(Suggestion::new(
-            "FRENCH_WHITESPACE".to_string(),
-            "Espace insécable après le guillemet.".to_string(),
-            Span::new(start.byte..end.byte, start.char..end.char),
-            vec![replacement],
-        ));
-    }
-    out
-}
-
 /// LT ar-specific whitespace rules: `ARABIC_QM_WHITESPACE` (space before
 /// the Arabic question mark ؟) and `ARABIC_SC_WHITESPACE` (space before
 /// the Arabic semicolon ؛). Probed on LT 6.5: both flag the whitespace
@@ -1283,79 +1161,6 @@ pub(crate) fn arabic_punct_whitespace(sentence: &Sentence, lang: Option<&str>) -
     out
 }
 
-/// LT `AvsAnRule` (`EN_A_VS_AN`): a/an selection based on the sound of the
-/// following word, using LT's own det_a/det_an exception lists.
-pub(crate) fn a_vs_an(sentence: &Sentence, lang: Option<&str>) -> Vec<Suggestion> {
-    if lang != Some("en") {
-        return Vec::new();
-    }
-    let det_a: &std::collections::HashSet<String> = static_ref!(
-        std::collections::HashSet<String> = wordlist(
-            include_str!("builtin_data/en/det_a.txt"))
-            .into_iter()
-            .map(|w: &'static str| w.trim().to_lowercase())
-            .collect()
-    );
-    let det_an: &std::collections::HashSet<String> = static_ref!(
-        std::collections::HashSet<String> = wordlist(
-            include_str!("builtin_data/en/det_an.txt"))
-            .into_iter()
-            .map(|w: &'static str| w.trim().to_lowercase())
-            .collect()
-    );
-    let tokens: Vec<_> = sentence.iter().collect();
-    let mut out = Vec::new();
-    for i in 0..tokens.len().saturating_sub(1) {
-        let word = tokens[i].word().as_str();
-        let article = match word {
-            "a" | "A" => "an",
-            "an" | "An" => "a",
-            _ => continue,
-        };
-        let next_raw = tokens[i + 1].word().as_str();
-        let next = next_raw.trim_matches(|c: char| !c.is_alphanumeric());
-        let first = match next.chars().next() {
-            Some(c) => c,
-            None => continue,
-        };
-        if first.is_ascii_digit() {
-            // numbers: sound is ambiguous ("an 8" but "a 5")
-            continue;
-        }
-        let lower = next.to_lowercase();
-        let all_caps = next.chars().any(|c| c.is_alphabetic())
-            && next.chars().all(|c| !c.is_lowercase());
-        // hyphenated words ("one-time"): decide by the first segment
-        let first_segment = next.split(['-', '\u{2011}']).next().unwrap_or(next);
-        let seg_lower = first_segment.to_lowercase();
-        let needs_an = if det_an.contains(&lower) {
-            true
-        } else if det_a.contains(&lower) || det_a.contains(&seg_lower) {
-            false
-        } else if det_an.contains(&seg_lower) {
-            true
-        } else if all_caps {
-            // abbreviations: ambiguous sound
-            continue;
-        } else {
-            "aeiou".contains(first.to_ascii_lowercase())
-        };
-        if (word.eq_ignore_ascii_case("a") && needs_an)
-            || (word.eq_ignore_ascii_case("an") && !needs_an)
-        {
-            let start = tokens[i].span().start();
-            let end = tokens[i].span().end();
-            out.push(Suggestion::new(
-                "EN_A_VS_AN".to_string(),
-                "Use a different article.".to_string(),
-                Span::new(start.byte..end.byte, start.char..end.char),
-                vec![article.to_string()],
-            ));
-        }
-    }
-    out
-}
-
 // ---------------------------------------------------------------------------
 // Text-level builtin families (task-4), empirically aligned with the local
 // LT 6.5: per-language rule IDs, glue semantics for unpaired brackets
@@ -1388,6 +1193,9 @@ struct TextCfg {
 }
 
 fn text_cfg(lang: &str) -> Option<TextCfg> {
+    if crate::rule::text::is_supported(Some(lang)) {
+        return None;
+    }
     let generic_unp = |brackets: bool, quotes: bool| UnpairedCfg {
         brackets,
         quotes,
@@ -1469,21 +1277,6 @@ fn text_cfg(lang: &str) -> Option<TextCfg> {
         },
         // en has two rules: EN_UNPAIRED_BRACKETS (brackets) and
         // EN_UNPAIRED_QUOTES (straight quotes)
-        "en" => TextCfg {
-            unp: Some(UnpairedCfg {
-                brackets: true,
-                quotes: true,
-                guillemets: false,
-                bracket_id: "EN_UNPAIRED_BRACKETS",
-                quote_id: "EN_UNPAIRED_QUOTES",
-                glued_only: true,
-            }),
-            dbl: "DOUBLE_PUNCTUATION",
-            ws: false,
-            comma: cws,
-            comma_close_bracket: cws,
-            comma_open_bracket: cws,
-        },
         // de flags spaced brackets as UNPAIRED too (no glue rule) and has
         // a separate quotes rule id
         "de" => TextCfg {

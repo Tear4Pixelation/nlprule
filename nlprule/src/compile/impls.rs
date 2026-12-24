@@ -23,7 +23,7 @@ use crate::{
     rules::{Rules, RulesLangOptions},
     tokenizer::{
         chunk,
-        multiword::{MultiwordTagger, MultiwordTaggerFields},
+        multiword::{MultiwordList, MultiwordOptions, MultiwordTagger},
         tag::{Tagger, TaggerLangOptions},
         Tokenizer, TokenizerLangOptions,
     },
@@ -31,80 +31,60 @@ use crate::{
     utils::{
         codec::{BitMask, Shared},
         dictionary::Inflections,
-        parallelism::MaybeParallelRefIterator,
         regex::Regex,
     },
 };
 
-use super::{parse_structure::BuildInfo, Error};
+use super::{parse_structure::BuildInfo, word_list::WordList, Error};
+use rayon::prelude::*;
 
 impl Tagger {
-    fn get_lines<S1: AsRef<Path>, S2: AsRef<Path>>(
-        paths: &[S1],
-        remove_paths: &[S2],
+    /// Reads files, without those that do not exist.
+    fn read_files<P: AsRef<Path>>(paths: &[P]) -> io::Result<Vec<String>> {
+        let existing = paths.iter().filter(|path| path.as_ref().exists());
+        existing.map(|path| fs_err::read_to_string(path.as_ref())).collect()
+    }
+
+    /// Word, lemma and tag of each line.
+    fn parse_lines<'t>(
+        texts: &'t [String],
+        removed_texts: &[String],
         splits_tags: bool,
-    ) -> std::io::Result<Vec<(String, String, String)>> {
-        let mut output = Vec::new();
-        let mut disallowed: HashSet<String> = HashSet::new();
+    ) -> Vec<(&'t str, &'t str, &'t str)> {
+        let removed: HashSet<&str> = removed_texts
+            .iter()
+            .flat_map(|text| text.lines())
+            .filter(|line| !line.starts_with('#'))
+            .collect();
 
-        for path in remove_paths {
-            if !path.as_ref().exists() {
-                continue;
+        let parse = |line: &'t str, separators: &[char]| {
+            // comments may be indented
+            let line = line.trim_start();
+            if line.starts_with('#') || line.is_empty() || removed.contains(line) {
+                return Vec::new();
             }
-            let file = File::open(path.as_ref())?;
-            let reader = std::io::BufReader::new(file);
-
-            for line in reader.lines() {
-                let line = line?;
-                if line.starts_with('#') {
-                    continue;
+            let mut parts = line.split(separators);
+            match (parts.next(), parts.next(), parts.next()) {
+                (Some(word), Some(lemma), Some(tags)) if splits_tags => {
+                    tags.split('+').map(|tag| (word, lemma, tag)).collect()
                 }
-
-                disallowed.insert(line.to_string());
-            }
-        }
-
-        for path in paths {
-            if !path.as_ref().exists() {
-                continue;
-            }
-            let file = File::open(path.as_ref())?;
-            let reader = std::io::BufReader::new(file);
-
-            for line in reader.lines() {
-                let line = line?;
-                // comments may be indented
-                let line = line.trim_start();
-                if line.starts_with('#') || line.is_empty() {
-                    continue;
-                }
-
-                if disallowed.contains(line) {
-                    continue;
-                }
-
-                let parts: Vec<_> = line.split('\t').collect();
-
-                if parts.len() < 3 {
+                (Some(word), Some(lemma), Some(tag)) => vec![(word, lemma, tag)],
+                _ => {
                     // tolerate malformed lines (e.g. word without tag)
                     log::warn!("skipping malformed dictionary line: {:?}", line);
-                    continue;
-                }
-
-                let word = parts[0].to_string();
-                let inflection = parts[1].to_string();
-
-                if splits_tags {
-                    for tag in parts[2].split('+') {
-                        output.push((word.clone(), inflection.clone(), tag.to_string()));
-                    }
-                } else {
-                    output.push((word, inflection, parts[2].to_string()));
+                    Vec::new()
                 }
             }
+        };
+        let mut lines = Vec::new();
+        for text in texts {
+            // some lists of LanguageTool declare other separators
+            let separators = text.lines().filter_map(declared_separators).last().unwrap_or_else(|| vec!['\t']);
+            // the parallel iterator does not remove "\r"
+            let parsed = text.par_lines().flat_map_iter(|line| parse(line.trim_end_matches('\r'), &separators));
+            lines.par_extend(parsed);
         }
-
-        Ok(output)
+        lines
     }
 
     /// Creates a tagger from raw files.
@@ -116,6 +96,7 @@ impl Tagger {
     /// separated by tabs, to be removed from the tagger if present in the files from `paths`.
     ///
     /// * `splits_tags`: Whether a line can have several tags, separated by `+`.
+    /// * `rule_tags`: Tags which only rules add to words.
     ///
     /// Also returns all known words, sorted. The words do not have IDs yet, see [BuildInfo::word_ids].
     pub(in crate::compile) fn from_dumps<S1: AsRef<Path>, S2: AsRef<Path>>(
@@ -124,44 +105,29 @@ impl Tagger {
         common_words: &HashSet<String>,
         lang_options: TaggerLangOptions,
         splits_tags: bool,
-    ) -> std::io::Result<(Self, Vec<String>)> {
-        let mut tag_store = HashSet::new();
-        let mut word_store = HashSet::new();
+        rule_tags: &HashSet<String>,
+    ) -> std::io::Result<(Self, WordList)> {
+        let texts = Tagger::read_files(paths)?;
+        let mut lines = Tagger::parse_lines(&texts, &Tagger::read_files(remove_paths)?, splits_tags);
+        // some exported dictionaries contain inflection-only rows with
+        // an empty surface form (e.g. crh); LT's loader ignores them
+        lines.retain(|(word, _, _)| !word.is_empty());
+        // the readings of a word have to keep their order
+        lines.par_sort_by(|(word, _, _), (other_word, _, _)| word.cmp(other_word));
 
+        let mut tag_store: HashSet<&str> = lines.iter().map(|(_, _, tag)| *tag).collect();
         // add language specific special tags
         tag_store.extend(lang_options.extra_tags.iter().map(|x| x.as_str()));
+        tag_store.extend(rule_tags.iter().map(|x| x.as_str()));
 
-        let lines = Tagger::get_lines(paths, remove_paths, splits_tags)?;
-
-        let punct = "!\"#$%&\\'()*+,-./:;<=>?@[\\]^_`{|}~";
-        for i in 0..punct.len() {
-            word_store.insert(&punct[i..(i + 1)]);
-        }
-
-        word_store.extend(common_words.iter().map(|x| x.as_str()));
-
-        for (word, inflection, tag) in lines.iter() {
-            // some exported dictionaries contain inflection-only rows with
-            // an empty surface form (e.g. crh); LT's loader ignores them
-            if word.is_empty() {
-                continue;
-            }
-            word_store.insert(word);
-            if !inflection.is_empty() {
-                word_store.insert(inflection);
-            }
-            tag_store.insert(tag);
-        }
-
-        // the empty string must not be part of any wordlist
-        assert!(!word_store.contains(""));
-
-        // word store ids should be consistent across runs
-        let mut word_store: Vec<_> = word_store.into_iter().collect();
-        word_store.sort_unstable();
-
-        // add special empty string to wordlist, must be the first element to have id 0
-        word_store.insert(0, "");
+        let punctuation = "!\"#$%&\\'()*+,-./:;<=>?@[\\]^_`{|}~";
+        let mut words: Vec<&str> = lines.iter().map(|(word, _, _)| *word).collect();
+        words.dedup();
+        let lemmas: HashSet<&str> = lines.par_iter().map(|(_, lemma, _)| *lemma).collect();
+        words.extend(lemmas);
+        words.extend((0..punctuation.len()).map(|i| &punctuation[i..(i + 1)]));
+        words.extend(common_words.iter().map(|word| word.as_str()));
+        let words = WordList::new(words);
 
         // tag store ids should be consistent across runs
         let mut tag_store: Vec<String> = tag_store
@@ -199,28 +165,18 @@ impl Tagger {
             tag_store.insert(i, special_pos.to_string());
         }
 
-        let words: Vec<String> = word_store.into_iter().map(|word| word.to_string()).collect();
         let tag_store: BiMap<_, _> = tag_store
             .iter()
             .enumerate()
             .map(|(i, x)| (x.to_string(), PosIdInt::from_value_unchecked(i as u16)))
             .collect();
 
-        let mut readings: HashMap<&str, Vec<(String, u16)>> = HashMap::new();
-        for (word, lemma, tag) in lines.iter().filter(|(word, _, _)| !word.is_empty()) {
-            let pos = tag_store.get_by_left(tag).unwrap();
-            readings
-                .entry(word)
-                .or_default()
-                .push((lemma.clone(), pos.value()));
-        }
+        let tag_ids: HashMap<&str, u16> = tag_store.iter().map(|(tag, id)| (tag.as_str(), id.value())).collect();
+        let entries: Vec<_> = lines.par_iter().map(|(word, lemma, tag)| (*word, *lemma, tag_ids[tag])).collect();
+        drop(lines);
 
         let tagger = Tagger {
-            readings: Inflections::new(
-                readings
-                    .into_iter()
-                    .map(|(word, readings)| (word.to_string(), readings)),
-            ),
+            readings: Inflections::new(&entries),
             word_ids: Default::default(),
             tag_store,
             lang_options,
@@ -229,63 +185,44 @@ impl Tagger {
     }
 }
 
+/// The separators in a line like `#separatorRegExp=[\t;]`
+fn declared_separators(line: &str) -> Option<Vec<char>> {
+    let declared = line.trim().strip_prefix("#separatorRegExp=")?;
+    let declared = declared.trim_start_matches('[').trim_end_matches(']');
+    let separators: Vec<_> = declared.replace("\\t", "\t").chars().filter(|char| *char != '\\').collect();
+    (!separators.is_empty()).then(|| separators)
+}
+
 impl MultiwordTagger {
-    pub(in crate::compile) fn from_dump<P: AsRef<Path>>(
-        dump: P,
-        info: &BuildInfo,
-    ) -> Result<Self, io::Error> {
-        let reader = BufReader::new(File::open(dump.as_ref())?);
-        let mut multiwords = Vec::new();
-
-        // some languages declare a custom separator e.g. `#separatorRegExp=[\t;]`
-        let mut separators: Vec<char> = vec!['\t'];
-
-        for line in reader.lines() {
-            let line = line?;
-
-            // the separator declaration must be checked before comment stripping
-            // (the line itself starts with '#')
-            if let Some(rest) = line.trim().strip_prefix("separatorRegExp=[") {
-                if let Some(end) = rest.strip_suffix(']') {
-                    // the declaration is a regex char class; translate `\t` to a tab
-                    separators = end
-                        .replace("\\t", "\t")
-                        .chars()
-                        .filter(|c| *c != '\\')
-                        .collect();
-                    if separators.is_empty() {
-                        separators = vec!['\t'];
-                    }
-                    continue;
-                }
-            }
-
-            // strip comments
-            let line = &line[..line.find('#').unwrap_or_else(|| line.len())].trim();
-            if line.is_empty() {
+    /// Reads the phrases like `MultiWordChunker` of LanguageTool.
+    pub(in crate::compile) fn from_dumps(phrases: &Path, ignored: &Path, language: &str) -> Result<Self, io::Error> {
+        let mut lists = Vec::new();
+        for options in MultiwordOptions::of(language) {
+            let path = if options.is_global { ignored } else { phrases };
+            if !path.exists() {
                 continue;
             }
-
-            // split at the first separator occurrence
-            let split = separators
-                .iter()
-                .filter_map(|sep| line.find(*sep).map(|idx| (idx, *sep)))
-                .min_by_key(|(idx, _)| *idx);
-
-            let (word, pos) = match split {
-                Some((idx, sep)) => (&line[..idx], &line[idx + sep.len_utf8()..]),
-                None => {
-                    log::warn!("skipping malformed multiword line: {:?}", line);
+            let mut separators = vec!['\t'];
+            let mut entries = Vec::new();
+            for line in BufReader::new(File::open(path)?).lines() {
+                let line = line?;
+                if let Some(declared) = declared_separators(&line) {
+                    separators = declared;
+                }
+                let line = line.split('#').next().unwrap_or("").trim();
+                if line.is_empty() {
                     continue;
                 }
-            };
-
-            let word: String = word.split_whitespace().collect::<Vec<_>>().join(" ");
-            let pos = info.tagger().id_tag(pos.trim()).to_owned_id();
-            multiwords.push((word, pos));
+                match (line.split_once(&separators[..]), options.tag) {
+                    (None, Some(tag)) => entries.push((line.to_string(), tag.to_string())),
+                    (Some((phrase, tag)), None) => entries.push((phrase.to_string(), tag.trim().to_string())),
+                    _ => log::warn!("skipping malformed multiword line: {:?}", line),
+                }
+            }
+            lists.push(MultiwordList::new(entries, options));
         }
 
-        Ok((MultiwordTaggerFields { multiwords }).into())
+        Ok(MultiwordTagger::new(lists, language))
     }
 }
 
@@ -300,11 +237,11 @@ impl TextMatcher {
                 matcher.empty_always_false.hash(&mut hasher);
                 let matcher_hash = hasher.finish();
 
-                let words = match info.mut_regex_cache().get(&matcher_hash) {
+                let words = match info.matched_words().get(&matcher_hash) {
                     Some(words) => words.clone(),
                     None => {
                         let words = Self::matching_words(&matcher, regex, info);
-                        info.mut_regex_cache().insert(matcher_hash, words.clone());
+                        info.matched_words().insert(matcher_hash, words.clone());
                         words
                     }
                 };
@@ -322,45 +259,27 @@ impl TextMatcher {
         // this cutoff is pretty arbitrary but without any threshold the size of some sets blows up
         // the vast majority of regexes matches less than 100 strings from manual inspection
         const MAX_WORDS: usize = 100;
-        /// Matching stops after this many words if there are too many matches already
-        const CHUNK_SIZE: usize = 1 << 16;
 
-        let is_match = |index: &u32| matcher.is_match(info.word(*index), None, None);
+        let is_match = |word: &str| matcher.is_match(word, None, None);
 
         // a regex which only matches a few texts can be looked up instead of matching every word against the regex
         if let Some(literals) = matching_texts(regex.as_str()).filter(|_| !matcher.negate) {
             let mut words: Vec<_> = literals
                 .iter()
                 .flat_map(|word| info.words_ignoring_case(word))
-                .copied()
-                .filter(is_match)
+                .filter(|index| is_match(info.words().get(*index)))
                 .collect();
             words.sort_unstable();
             words.dedup();
             return Some(words).filter(|words| words.len() <= MAX_WORDS);
         }
 
-        let fast_regex = super::utils::fast_regex(regex.as_str());
-        let mut words = Vec::new();
-        for chunk in info.word_indices().chunks(CHUNK_SIZE) {
-            words.extend(
-                chunk
-                    .maybe_par_iter()
-                    .map(|index| *index)
-                    .filter(|index| match &fast_regex {
-                        // the matcher treats some words differently, e.g. empty ones
-                        Some(regex) => {
-                            regex.is_match(info.word(*index)) != matcher.negate && is_match(index)
-                        }
-                        None => is_match(index),
-                    })
-                    .collect::<Vec<u32>>(),
-            );
-            if words.len() > MAX_WORDS {
-                return None;
+        if !matcher.negate {
+            if let Some(words) = info.words().matching(regex.as_str(), MAX_WORDS, is_match) {
+                return words;
             }
         }
-        Some(words)
+        info.words().filter(MAX_WORDS, is_match)
     }
 }
 
@@ -378,6 +297,15 @@ impl PosMatcher {
     }
 }
 
+/// The variants of a language with their own rules, the default one first
+fn variants(grammar_path: &Path) -> Vec<String> {
+    let entries = std::fs::read_dir(grammar_path.with_file_name("variants")).into_iter().flatten().flatten();
+    let mut variants: Vec<_> = entries.filter_map(|entry| entry.file_name().into_string().ok()).collect();
+    // like `getDefaultLanguageVariant` of LanguageTool
+    variants.sort_by_key(|variant| (variant != "pt-PT", variant.clone()));
+    variants
+}
+
 impl Rules {
     pub(in crate::compile) fn from_xml<P: AsRef<Path>>(
         path: P,
@@ -385,7 +313,26 @@ impl Rules {
         options: RulesLangOptions,
         filter_data: crate::rule::filter_data::FilterData,
     ) -> Self {
-        let (rules, mut regex_rules) = super::parse_structure::read_rules(path);
+        let path = path.as_ref();
+        let variants = variants(path);
+        // the rules of all variants of the language, then those of each variant, like LanguageTool
+        let mut files = vec![(path.to_path_buf(), None)];
+        files.push((path.with_file_name("style.xml"), None));
+        for (i, variant) in variants.iter().enumerate() {
+            for name in &["grammar.xml", "style.xml"] {
+                files.push((path.with_file_name("variants").join(variant).join(name), Some(i as u8)));
+            }
+        }
+        let mut rules = Vec::new();
+        let mut regex_rules: Vec<crate::rule::regex_rule::RegexRuleDef> = Vec::new();
+        for (i, (file, variant)) in files.iter().enumerate().filter(|(_, (file, _))| file.exists()) {
+            // of the other files, only the rules which are on by default are used
+            let is_main_file = i == 0;
+            let (file_rules, file_regex_rules) = super::parse_structure::read_rules(file);
+            rules.extend(file_rules.into_iter().map(|rule| (rule, *variant, is_main_file)));
+            let used = file_regex_rules.into_iter().filter(|rule| is_main_file || rule.enabled);
+            regex_rules.extend(used.map(|rule| crate::rule::regex_rule::RegexRuleDef { variant: *variant, ..rule }));
+        }
         if std::env::var("NLPRULE_NO_REGEX_RULES").is_ok() {
             regex_rules = Vec::new();
         }
@@ -393,9 +340,13 @@ impl Rules {
 
         let rules: Vec<_> = rules
             .into_iter()
-            .filter_map(|x| match x {
+            .filter_map(|(rule, variant, is_main_file)| match rule {
                 Ok((rule_structure, group, category)) => {
                     let category = category.expect("grammar rules must have category");
+                    let is_enabled = !super::structure::is_off(&rule_structure, group.as_ref(), &category);
+                    if !is_enabled && !is_main_file {
+                        return None;
+                    }
                     let id = Category::new(category.id.as_str());
 
                     let id = if let Some(group) = &group {
@@ -413,38 +364,6 @@ impl Rules {
                                 .expect("ID must be set if not in group."),
                         )
                         .join(0)
-                    };
-
-                    let rule_on = match rule_structure.default.as_deref() {
-                        Some("off") | Some("temp_off") => false,
-                        Some("on") | None => true,
-                        Some(x) => panic!("unknown `default` value: {}", x),
-                    };
-
-                    let group_on = match group.as_ref().and_then(|x| x.default.as_deref()) {
-                        Some("off") | Some("temp_off") => false,
-                        Some("on") | None => true,
-                        Some(x) => panic!("unknown `default` value: {}", x),
-                    };
-
-                    // LT 6.x: rules tagged "picky" (on the rule or its
-                    // group) are off at the default level, which is what
-                    // the HTTP server runs
-                    let picky_off = rule_structure
-                        .tags
-                        .as_deref()
-                        .map(|x| x.split_whitespace().any(|t| t == "picky"))
-                        .unwrap_or(false)
-                        || group
-                            .as_ref()
-                            .and_then(|g| g.tags.as_deref())
-                            .map(|x| x.split_whitespace().any(|t| t == "picky"))
-                            .unwrap_or(false);
-
-                    let category_on = match category.default.as_deref() {
-                        Some("off") | Some("temp_off") => false,
-                        Some("on") | None => true,
-                        Some(x) => panic!("unknown `default` value: {}", x),
                     };
 
                     let name = rule_structure.name.as_ref().map_or_else(
@@ -470,7 +389,8 @@ impl Rules {
                                 rule.name = name;
                                 rule.category_name = category.name;
                                 rule.category_type = category.kind;
-                                rule.enabled = category_on && group_on && rule_on && !picky_off;
+                                rule.enabled = is_enabled;
+                                rule.variant = variant;
                                 Some(rule)
                             } else {
                                 None
@@ -507,7 +427,9 @@ impl Rules {
             synth: build_info.synthesizer().cloned(),
             filter_data,
             builtin_lang: None,
+            variants,
             regex_rules,
+            replace_rules: Vec::new(),
             exceptions: Default::default(),
             word_lists: Default::default(),
             tables: Default::default(),
@@ -559,8 +481,13 @@ impl Tokenizer {
         sentencizer: crate::tokenizer::sentences::SentenceSplitter,
         lang_options: TokenizerLangOptions,
     ) -> Result<Self, Error> {
-        let rules = super::parse_structure::read_disambiguation_rules(path);
-        let mut error = None;
+        let mut rules = super::parse_structure::read_disambiguation_rules(path.as_ref());
+        // the rules some languages share come after their own ones
+        let global_path = path.as_ref().with_file_name("disambiguation-global.xml");
+        if global_path.exists() {
+            rules.extend(super::parse_structure::read_disambiguation_rules(global_path));
+        }
+        let mut errors: Vec<String> = Vec::new();
 
         let rules: Vec<_> = rules
             .into_iter()
@@ -582,8 +509,7 @@ impl Tokenizer {
 
                     match DisambiguationRule::from_rule_structure(rule_structure, build_info) {
                         Ok(mut rule) => {
-                            if error.is_none()
-                                && (lang_options.ids.is_empty()
+                            if (lang_options.ids.is_empty()
                                     || lang_options.ids.iter().any(|x| x.is_match(&id)))
                                 && !lang_options.ignore_ids.iter().any(|x| x.is_match(&id))
                             {
@@ -595,30 +521,23 @@ impl Tokenizer {
                             }
                         }
                         Err(x) => {
-                            if error.is_none() {
-                                error = Some(format!("[Rule] {}", x));
-                            }
+                            errors.push(format!("[Rule:{}] {}", id, x));
                             None
                         }
                     }
                 }
                 Err(x) => {
-                    if error.is_none() {
-                        error = Some(format!("[Structure] {}", x));
-                    }
+                    errors.push(format!("[Structure] {}", x));
                     None
                 }
             })
             .collect();
 
-        if let Some(x) = error {
+        if !errors.is_empty() {
             if lang_options.allow_errors {
-                warn!("Error constructing Disambiguator: {}", x)
+                warn!("Errors constructing Disambiguator: {:#?}", errors)
             } else {
-                return Err(Error::Unexpected(format!(
-                    "Error constructing Disambiguator: {}",
-                    x
-                )));
+                return Err(Error::Unexpected(format!("Errors constructing Disambiguator: {:?}", errors)));
             }
         }
 

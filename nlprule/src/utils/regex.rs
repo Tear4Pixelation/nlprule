@@ -9,6 +9,44 @@ use std::hash::{Hash, Hasher};
 
 pub use regex_impl::{CaptureMatches, Captures, Match, Matches};
 
+/// Fills the groups into a replacement like Java's `Matcher.appendReplacement`: `$12` is group 12 if there
+/// is one and otherwise group 1 and a 2, a backslash makes the next character literal.
+#[allow(dead_code)]
+fn expand_replacement<'t>(
+    replacement: &str,
+    group_count: usize,
+    group: impl Fn(usize) -> Option<&'t str>,
+) -> String {
+    let mut out = String::with_capacity(replacement.len());
+    let mut chars = replacement.chars().peekable();
+
+    while let Some(char) = chars.next() {
+        match char {
+            '\\' => out.extend(chars.next()),
+            '$' => match chars.peek().and_then(|digit| digit.to_digit(10)) {
+                Some(digit) => {
+                    chars.next();
+                    let mut index = digit as usize;
+                    while let Some(digit) = chars.peek().and_then(|digit| digit.to_digit(10)) {
+                        if index * 10 + digit as usize >= group_count {
+                            break;
+                        }
+                        index = index * 10 + digit as usize;
+                        chars.next();
+                    }
+                    if index < group_count {
+                        out.push_str(group(index).unwrap_or(""));
+                    }
+                }
+                None => out.push('$'),
+            },
+            _ => out.push(char),
+        }
+    }
+
+    out
+}
+
 #[derive(Debug)]
 pub struct Regex {
     regex_str: String,
@@ -194,15 +232,9 @@ mod regex_impl_fancy {
 
                 out.push(text[index..mat.start()].to_string());
 
-                let mut replacement = replacement.to_string();
-                for i in 1..captures.len() {
-                    replacement = replacement.replace(
-                        &format!("${}", i),
-                        captures.get(i).map_or("", |x| x.as_str()),
-                    );
-                }
-
-                out.push(replacement);
+                out.push(super::expand_replacement(replacement, captures.len(), |group| {
+                    captures.get(group).map(|x| x.as_str())
+                }));
                 index = mat.end();
             }
 
@@ -354,13 +386,7 @@ mod regex_impl_onig {
 
         pub fn replace_all(&self, text: &str, replacement: &str) -> String {
             self.regex.replace_all(&text, |caps: &onig::Captures| {
-                let mut replacement = replacement.to_owned();
-
-                for i in 1..caps.len() {
-                    replacement = replacement.replace(&format!("${}", i), caps.at(i).unwrap_or(""));
-                }
-
-                replacement
+                super::expand_replacement(replacement, caps.len(), |group| caps.at(group))
             })
         }
     }
@@ -518,5 +544,18 @@ cfg_if::cfg_if! {
         use regex_impl_onig as regex_impl;
     } else {
         use regex_impl_fancy as regex_impl;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Regex;
+
+    #[test]
+    fn replaces_like_java() {
+        let regex = Regex::new("(s)ub(.)".into());
+        assert_eq!(regex.replace_all("sub:", "$1ą$2"), "są:");
+        assert_eq!(regex.replace_all("sub:", r"$1\3S$2"), "s3S:");
+        assert_eq!(regex.replace_all("sub:", r"$12\-"), "s2-");
     }
 }
