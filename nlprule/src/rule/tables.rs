@@ -8,6 +8,7 @@
 use crate::builtins::parts_known;
 use crate::rule::filter_data::SpellerDict;
 use crate::rule::german::Immunization;
+use crate::rule::spelling::Spelling;
 use crate::rule::synthesizer::Synthesizer;
 use crate::rule::Exceptions;
 use crate::types::*;
@@ -66,6 +67,7 @@ pub(crate) struct Resources<'a> {
     pub exceptions: &'a Exceptions,
     pub synthesizer: Option<&'a Synthesizer>,
     pub speller: Option<&'a SpellerDict>,
+    pub spelling: Option<&'a Spelling>,
 }
 
 // spellings of compounds, as bits
@@ -453,9 +455,13 @@ impl TableRule {
                 replacements.push(parts.concat());
             }
         }
-        let is_known = |word: &String| match resources.speller.filter(|_| self.has("checks_spelling")) {
-            Some(speller) => !speller.is_prohibited(word) && (speller.is_known(word) || parts_known(word, speller)),
-            None => true,
+        let is_known = |word: &String| match (resources.spelling, resources.speller) {
+            _ if !self.has("checks_spelling") => true,
+            (Some(spelling), _) => !spelling.is_misspelled(word) && !spelling.is_prohibited(word),
+            (None, Some(speller)) => {
+                !speller.is_prohibited(word) && (speller.is_known(word) || parts_known(word, speller))
+            }
+            (None, None) => true,
         };
         replacements
             .into_iter()

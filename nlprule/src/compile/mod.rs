@@ -175,6 +175,7 @@ pub fn compile(
     let synth_kind = match lang_code.trim() {
         "de" => crate::rule::synthesizer::SynthesizerKind::German,
         "ca" => crate::rule::synthesizer::SynthesizerKind::Catalan,
+        "en" => crate::rule::synthesizer::SynthesizerKind::English,
         _ => crate::rule::synthesizer::SynthesizerKind::Default,
     };
     let manual_synth_paths = [

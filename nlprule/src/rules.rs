@@ -427,6 +427,7 @@ impl Rules {
                 exceptions: &self.exceptions,
                 synthesizer: self.synth.as_deref(),
                 speller: self.filter_data.speller.as_ref(),
+                spelling: self.filter_data.spelling.as_ref(),
             },
         ));
         out.extend(ctx.text_suggestions.iter().filter(|suggestion| {

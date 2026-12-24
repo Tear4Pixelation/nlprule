@@ -23,6 +23,8 @@ pub enum SynthesizerKind {
     /// CatalanSynthesizer: verb synthesis over a valencia-variant dictionary,
     /// falling back to central-variant verb tags when the base lookup is empty.
     Catalan,
+    /// EnglishSynthesizer: contractions are no forms.
+    English,
 }
 
 impl Default for SynthesizerKind {
@@ -91,6 +93,11 @@ impl Synthesizer {
 
         if let Some(remove_forms) = self.removed.get(&(lemma.to_string(), pos.to_string())) {
             results.retain(|x| !remove_forms.contains(x));
+        }
+
+        if self.kind == SynthesizerKind::English {
+            const EXCEPTIONS: [&str; 7] = ["ne'er", "e'er", "o'er", "ol'", "ma'am", "n't", "informations"];
+            results.retain(|form| !form.starts_with('\'') && !EXCEPTIONS.contains(&form.as_str()));
         }
 
         results
@@ -207,7 +214,7 @@ impl Synthesizer {
     /// Mirrors `BaseSynthesizer.getPosTagCorrection` (and overrides e.g. in German).
     pub fn pos_tag_correction(&self, pos_tag: String) -> String {
         match self.kind {
-            SynthesizerKind::German | SynthesizerKind::Default | SynthesizerKind::Catalan => pos_tag,
+            _ => pos_tag,
         }
     }
 
