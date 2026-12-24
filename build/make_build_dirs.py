@@ -8,6 +8,10 @@ Requires Java (11+) on PATH or via --java to run the DictionaryExporter.
 
 Usage:
     python make_build_dirs.py --lt_dir /path/to/LanguageTool-6.5 --out_root ../data
+
+The chunker for English is large (about 1.6 MB compressed). With --chunker_sentences, a file with a few hundred
+thousand English sentences, one per line, a small one is trained to give the same results (needs cargo, about 10
+minutes and up to 11 GB of memory).
 """
 
 from argparse import ArgumentParser
@@ -21,10 +25,15 @@ import json
 import os
 import re
 import logging
+import sys
 
 import lxml.etree as ET
 import wordfreq
 
+import global_files
+import replace_rules
+import spelling
+import variant_rules
 from chunker import write_chunker
 
 MAX_TABLE_LINES = 10000
@@ -63,6 +72,15 @@ DICT_SOURCES = {
 
 # languages whose grammar/disambiguation XML must be fetched from LT master
 GITHUB_ONLY = {"lt", "ml", "sr"}
+
+# languages whose word lists are checked by `rule/tables.rs`, see TableRuleExporter.java
+TABLE_LANGUAGES = {"de", "en"}
+
+# the default variant of a language, if some rules in Java are only in its variants
+DEFAULT_VARIANTS = {"de": "de-DE", "en": "en-US", "pt": "pt-BR"}
+
+# languages whose style rules are used
+STYLE_LANGUAGES = {"de", "en", "es", "fr", "nl", "pt"}
 
 # wordfreq language codes where they differ from the LT code
 WORDFREQ_CODES = {
@@ -701,7 +719,7 @@ def make_build_dir(lang, lt_dir, out_root, java, classpath, keep_going):
     # convert LT SimpleReplaceRule data tables into XML rules
     if grammar.exists():
         tables = []
-        if dist_rules.exists():
+        if dist_rules.exists() and lang not in TABLE_LANGUAGES and lang not in replace_rules.LANGUAGES:
             for table in sorted(dist_rules.glob("replace*.txt")):
                 tables.append((table.stem, table))
         if lang == "sr":
@@ -739,6 +757,37 @@ def make_build_dir(lang, lt_dir, out_root, java, classpath, keep_going):
     return True
 
 
+def add_general_data(langs, lt_dir, out_root, java):
+    """Data which is created in the same way for several languages, each by its own script."""
+    scripts = Path(__file__).resolve().parent
+
+    def run_script(command, languages):
+        languages = [lang for lang in langs if lang in languages]
+        if languages:
+            sh([*command, *languages])
+
+    def python(name):
+        return [sys.executable, str(scripts / name), str(lt_dir), str(out_root)]
+
+    run_script(python("global_files.py"), global_files.LANGUAGES)
+    run_script(python("style_rules.py"), STYLE_LANGUAGES)
+    run_script(python("variant_rules.py"), variant_rules.VARIANTS)
+    run_script(python("replace_rules.py"), replace_rules.LANGUAGES)
+    run_script(python("spelling.py"), spelling.LANGUAGES)
+    classpath = os.pathsep.join([str(lt_dir / "languagetool.jar"), str(lt_dir), str(lt_dir / "libs" / "*")])
+    for lang in langs:
+        exporters = ["JavaRuleExporter"] * (lang not in GITHUB_ONLY) + ["TableRuleExporter"] * (lang in TABLE_LANGUAGES)
+        for exporter in exporters:
+            program = str(scripts / f"{exporter}.java")
+            sh([java, "-cp", classpath, program, str(out_root), DEFAULT_VARIANTS.get(lang, lang)])
+
+
+def train_chunker(sentences, build_dir):
+    command = ["cargo", "run", "--release", "-p", "nlprule", "--features", "compile,bin,zh,ja", "--bin", "distill_chunker", "--"]
+    options = ["--models", build_dir / "chunker.json", "--sentences", sentences, "--output", build_dir / "chunker.bin"]
+    sh([*command, *map(str, options)], cwd=Path(__file__).resolve().parent.parent)
+
+
 def main():
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     parser = ArgumentParser()
@@ -747,6 +796,7 @@ def main():
     parser.add_argument("--java", default="java")
     parser.add_argument("--langs", nargs="*", default=None)
     parser.add_argument("--keep-going", action="store_true")
+    parser.add_argument("--chunker_sentences", type=Path, help="text to train a small chunker for English with")
     args = parser.parse_args()
 
     lt_dir = args.lt_dir.resolve()
@@ -772,6 +822,10 @@ def main():
         except Exception as e:  # noqa: BLE001
             logging.exception("%s failed: %s", lang, e)
             failures.append(lang)
+
+    add_general_data([lang for lang in langs if lang not in failures], lt_dir, out_root, args.java)
+    if args.chunker_sentences and "en" in langs and "en" not in failures:
+        train_chunker(args.chunker_sentences.resolve(), out_root / "en")
 
     if failures:
         logging.error("failed languages: %s", failures)

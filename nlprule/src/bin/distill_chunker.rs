@@ -1,7 +1,7 @@
 //! Creates a small chunker from the models of OpenNLP, which `compile` then uses instead of them.
 //!
 //! The text for the training is a file with one sentence per line; a few hundred thousand sentences of different kinds
-//! work well. A second file is used to measure how often both chunkers agree.
+//! work well. An optional second file is used to measure how often both chunkers agree.
 
 use clap::Parser;
 use nlprule::compile::distill::{agreement, distill, Options};
@@ -16,19 +16,19 @@ struct Arguments {
     #[clap(long, parse(from_os_str))]
     sentences: PathBuf,
     #[clap(long, parse(from_os_str))]
-    test_sentences: PathBuf,
+    test_sentences: Option<PathBuf>,
     /// chunker.bin in the build directory
     #[clap(long, parse(from_os_str))]
     output: PathBuf,
     #[clap(long, default_value = "3")]
     token_penalty: f32,
-    #[clap(long, default_value = "8")]
+    #[clap(long, default_value = "40")]
     tag_penalty: f32,
-    #[clap(long, default_value = "8")]
+    #[clap(long, default_value = "40")]
     chunk_penalty: f32,
-    #[clap(long, default_value = "5")]
+    #[clap(long, default_value = "30")]
     minimum_count: u32,
-    #[clap(long, default_value = "5")]
+    #[clap(long, default_value = "100")]
     minimum_word_count: u32,
     #[clap(long, default_value = "2")]
     rounds: usize,
@@ -54,7 +54,9 @@ fn main() -> Result<(), Error> {
     };
     let small = distill(&large, &read_lines(&arguments.sentences, arguments.limit), &options);
     write_chunker(&small, &arguments.output)?;
-    let [tags, chunks, sentences] = agreement(&large, &small, &read_lines(&arguments.test_sentences, usize::MAX));
-    println!("same tags: {:.3}, same chunks: {:.3}, sentences with the same chunks: {:.3}", tags, chunks, sentences);
+    if let Some(path) = &arguments.test_sentences {
+        let [tags, chunks, sentences] = agreement(&large, &small, &read_lines(path, usize::MAX));
+        println!("same tags: {:.3}, same chunks: {:.3}, sentences with the same chunks: {:.3}", tags, chunks, sentences);
+    }
     Ok(())
 }
