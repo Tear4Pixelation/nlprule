@@ -432,6 +432,7 @@ impl Rules {
             replace_rules: Vec::new(),
             exceptions: Default::default(),
             word_lists: Default::default(),
+            priorities: Default::default(),
             index: Default::default(),
         }
     }

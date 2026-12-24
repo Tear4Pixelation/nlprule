@@ -500,13 +500,18 @@ impl Match {
 
         // append skipped tokens if requested
         if self.include_skipped.is_some() {
+            // without the space before the next element, and with "following" without the one before the tokens
             let skipped = skipped_tokens_text(self.id, sentence, graph);
+            let skipped = match self.include_skipped {
+                Some(IncludeSkipped::Following) => skipped.trim(),
+                _ => skipped.trim_end(),
+            };
 
             if !skipped.is_empty() {
                 forms = forms
                     .into_iter()
                     .map(|form| match self.include_skipped {
-                        Some(IncludeSkipped::Following) => skipped.clone(),
+                        Some(IncludeSkipped::Following) => skipped.to_string(),
                         _ => format!("{}{}", form, skipped),
                     })
                     .collect();
