@@ -75,7 +75,7 @@ DICT_SOURCES = {
 GITHUB_ONLY = {"lt", "ml", "sr"}
 
 # languages whose word lists are checked by `rule/tables.rs`, see TableRuleExporter.java
-TABLE_LANGUAGES = {"de", "en"}
+TABLE_LANGUAGES = {"ar", "de", "en", "km", "sv"}
 
 # the default variant of a language, if some rules in Java are only in its variants
 DEFAULT_VARIANTS = {"de": "de-DE", "en": "en-US", "pt": "pt-BR"}

@@ -358,6 +358,12 @@ impl Tokenizer {
                     Some(_) => Cow::Owned(token_text.replace('’', "'")),
                     None => word_text,
                 };
+                // the words of the Arabic dictionary have no vowel signs
+                let dictionary_word = if self.tagger.lang_options().arabic_stemming {
+                    Cow::Owned(ar_stem::remove_tashkeel(&word_text))
+                } else {
+                    Cow::Borrowed(word_text.as_ref())
+                };
                 let mut tags: Vec<_> = if is_french {
                     french::tags(&self.tagger, &word_text)
                 } else if self.tagger.lang_options().german && !is_sentence_start {
@@ -367,7 +373,7 @@ impl Tokenizer {
                 } else {
                     self.tagger
                         .get_tags_with_options(
-                            &word_text,
+                            &dictionary_word,
                             if is_sentence_start { Some(true) } else { None },
                             None,
                         )

@@ -413,15 +413,7 @@ impl Rules {
             sentence,
             self.builtin_lang.as_deref(),
         ));
-        out.extend(crate::builtins::arabic_punct_whitespace(
-            sentence,
-            self.builtin_lang.as_deref(),
-        ));
         out.extend(crate::rule::text::apply(
-            sentence,
-            self.builtin_lang.as_deref(),
-        ));
-        out.extend(crate::builtins::arabic_diacritics(
             sentence,
             self.builtin_lang.as_deref(),
         ));

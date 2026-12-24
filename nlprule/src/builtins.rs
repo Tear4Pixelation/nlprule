@@ -469,11 +469,6 @@ pub(crate) fn text_family_ids(lang: Option<&str>) -> Vec<&'static str> {
             }
         }
     }
-    if lang == "ar" {
-        out.push("ARABIC_QM_WHITESPACE");
-        out.push("ARABIC_SC_WHITESPACE");
-        out.push("AR_DIACRITICS_REPLACE");
-    }
     if lang == "de" {
         out.push("DE_AGREEMENT");
         out.push("DE_AGREEMENT2");
@@ -536,11 +531,6 @@ fn spelling_config(lang: &str) -> Option<SpellingRuleConfig> {
         },
         // spellers that fire in the local LT 6.5 corpus measurement
         // (wordlists dumped from their morfologik/hunspell dictionaries)
-        // eo: Esperanto hunspell (eo.dic + accept lists)
-        "eo" => SpellingRuleConfig {
-            id: "HUNSPELL_RULE",
-            latin_script: true,
-        },
         "crh" => SpellingRuleConfig {
             id: "MORFOLOGIK_RULE_CRH_UA",
             latin_script: true,
@@ -557,10 +547,6 @@ fn spelling_config(lang: &str) -> Option<SpellingRuleConfig> {
             id: "MORFOLOGIK_RULE_AST",
             latin_script: true,
         },
-        "ar" => SpellingRuleConfig {
-            id: "HUNSPELL_RULE_AR",
-            latin_script: false,
-        },
         "en" => SpellingRuleConfig {
             id: "MORFOLOGIK_RULE_EN_US",
             latin_script: true,
@@ -575,12 +561,6 @@ fn spelling_config(lang: &str) -> Option<SpellingRuleConfig> {
         "pl" => SpellingRuleConfig {
             id: "MORFOLOGIK_RULE_PL_PL",
             latin_script: true,
-        },
-        // LT's KhmerHunspellRule: generic id, khmer script, hunspell
-        // km_KH dictionary as the accepted-words wordlist
-        "km" => SpellingRuleConfig {
-            id: "HUNSPELL_RULE",
-            latin_script: false,
         },
         _ => return None,
     })
@@ -640,21 +620,6 @@ fn is_latin(c: char) -> bool {
         || (0x100..=0x24F).contains(&cp)
         || (0x1E00..=0x1EFF).contains(&cp)
 }
-
-/// Java's \\p{L} — Unicode general category L* exactly. Khmer vowel signs
-/// and diacritics (U+17B4..U+17DB, U+17DD) are marks/signs, not letters:
-/// LT's HunspellRule.tokenizeText splits runs on them, so hunspell checks
-/// each consonant cluster of a Khmer word ("បញ្ញត្តិ" → "បញ" "ញត" "តិ"),
-/// flagging every cluster missing from the km_KH dictionary. Outside the
-/// Khmer block is_alphabetic() is used (identical for Latin/digits).
-fn is_java_letter(c: char) -> bool {
-    match c as u32 {
-        0x1780..=0x17B3 | 0x17D7 | 0x17DC => true, // Khmer letters
-        0x17B4..=0x17D6 | 0x17D8..=0x17DB | 0x17DD => false, // marks/signs/punct
-        _ => c.is_alphabetic(),
-    }
-}
-
 /// Port of `MorfologikSpellerRule.match` (simplified: plain whole-token lookup,
 /// no wrong-split detection, no compound handling).
 pub(crate) fn morfologik_spelling(
@@ -687,47 +652,6 @@ pub(crate) fn morfologik_spelling(
     for (idx, token) in tokens.iter().enumerate() {
         let word = token.word().as_str();
         if word.is_empty() || is_url(word) || is_email(word) || is_spelling_ignored_token(token) {
-            continue;
-        }
-        // km: LT's KhmerHunspellRule splits tokens into \\p{L} runs (Khmer
-        // vowel signs/diacritics are split points) and hunspell-checks each
-        // consonant cluster — the generic whole-token path below would flag
-        // whole Khmer words instead. Wrong-split matches are skipped: they
-        // share this rule id with a direct flag, so id agreement is unaffected.
-        if lang == "km" {
-            let base = token.span().start();
-            // (byte_start, byte_end, char_start, char_end) per letter run
-            let mut runs: Vec<(usize, usize, usize, usize)> = Vec::new();
-            let mut open: Option<(usize, usize)> = None;
-            let mut ci = 0usize;
-            for (bi, c) in word.char_indices() {
-                if is_java_letter(c) {
-                    if open.is_none() {
-                        open = Some((bi, ci));
-                    }
-                } else if let Some((bs, cs)) = open.take() {
-                    runs.push((bs, bi, cs, ci));
-                }
-                ci += 1;
-            }
-            if let Some((bs, cs)) = open {
-                runs.push((bs, word.len(), cs, ci));
-            }
-            for (bs, be, cs, ce) in runs {
-                let run = &word[bs..be];
-                let prohibited = speller.is_prohibited(run);
-                let known = speller.is_known(run);
-                // HunspellRule.isMisspelled: (!spell && !ignoreWord) || isProhibited
-                if !prohibited && known {
-                    continue;
-                }
-                out.push(Suggestion::new(
-                    config.id.to_string(),
-                    "Possible spelling mistake found.".to_string(),
-                    Span::new(base.byte + bs..base.byte + be, base.char + cs..base.char + ce),
-                    Vec::new(),
-                ));
-            }
             continue;
         }
         if spelling_ignored(word, &config)
@@ -766,13 +690,6 @@ pub(crate) fn morfologik_spelling(
         {
             continue;
         }
-        // ArabicHunspellSpellerRule strips tashkeel before every lookup
-        let word = if lang == "ar" {
-            crate::tokenizer::ar_stem::remove_tashkeel(word)
-        } else {
-            word.to_string()
-        };
-        let word = word.as_str();
         let prohibited = speller.is_prohibited(word);
         if speller.is_known(word) && !prohibited {
             continue;
@@ -784,17 +701,6 @@ pub(crate) fn morfologik_spelling(
         };
         if !prohibited && is_ignored_case {
             continue;
-        }
-        // Esperanto hunspell is fully generative (any stem + ending is a
-        // valid word), so LT's eo speller de-facto only fires on vowel-less
-        // junk (probed: 'qzwxkj'/'Zzzzzz' fire; 'mangis'/'Haus' don't).
-        if lang == "eo" {
-            if word
-                .to_lowercase()
-                .contains(|c| matches!(c, 'a' | 'e' | 'i' | 'o' | 'u'))
-            {
-                continue;
-            }
         }
         let span = Span::from_positions(token.span().start(), token.span().end());
 
@@ -883,107 +789,6 @@ pub(crate) fn br_topo(sentence: &Sentence, lang: Option<&str>) -> Vec<Suggestion
                 "Brezhoneg: anv-lec'h brezhonek.".to_string(),
                 Span::new(s.byte..e.byte, s.char..e.char),
                 vec![brz.clone()],
-            ));
-        }
-    }
-    out
-}
-
-/// LT `ArabicDiacriticsRule` (id `AR_DIACRITICS_REPLACE`,
-/// AbstractSimpleReplaceRule2 over rules/ar/diacritics.txt): plain
-/// (undiacritized) words and short phrases that have a canonical
-/// diacritized form get flagged with the diacritized replacement.
-pub(crate) fn arabic_diacritics(sentence: &Sentence, lang: Option<&str>) -> Vec<Suggestion> {
-    if lang != Some("ar") {
-        return Vec::new();
-    }
-    // phrase (Vec of words) -> primary diacritized suggestion
-    let map = static_ref!(
-        std::collections::HashMap<Vec<String>, String> = {
-            let mut m = std::collections::HashMap::new();
-            for line in include_str!("builtin_data/ar/diacritics.txt").lines() {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with('#') || !line.contains('=') {
-                    continue;
-                }
-                let (key, vals) = line.split_once('=').unwrap();
-                let first = vals.split('\t').next().unwrap_or("");
-                let first = first.split('|').next().unwrap_or("").trim();
-                if first.is_empty() {
-                    continue;
-                }
-                m.insert(
-                    key.split_whitespace().map(str::to_string).collect::<Vec<_>>(),
-                    first.to_string(),
-                );
-            }
-            m
-        }
-    );
-    let tokens: Vec<_> = sentence.iter().collect();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < tokens.len() {
-        // try the longest phrase first (max 3 words in the data)
-        for len in (1..=3usize).rev() {
-            if i + len > tokens.len() {
-                continue;
-            }
-            let phrase: Vec<String> = tokens[i..i + len]
-                .iter()
-                .map(|t| t.word().as_str().to_string())
-                .collect();
-            if let Some(sugg) = map.get(&phrase) {
-                let start = tokens[i].span().start();
-                let end = tokens[i + len - 1].span().end();
-                out.push(Suggestion::new(
-                    "AR_DIACRITICS_REPLACE".to_string(),
-                    "Sustituir por la forma diacritizada.".to_string(),
-                    Span::new(start.byte..end.byte, start.char..end.char),
-                    vec![sugg.clone()],
-                ));
-                i += len;
-                break;
-            }
-        }
-        i += 1;
-    }
-    out
-}
-
-/// LT ar-specific whitespace rules: `ARABIC_QM_WHITESPACE` (space before
-/// the Arabic question mark ؟) and `ARABIC_SC_WHITESPACE` (space before
-/// the Arabic semicolon ؛). Probed on LT 6.5: both flag the whitespace
-/// run before the punctuation with a join suggestion.
-pub(crate) fn arabic_punct_whitespace(sentence: &Sentence, lang: Option<&str>) -> Vec<Suggestion> {
-    if lang != Some("ar") {
-        return Vec::new();
-    }
-    let tokens: Vec<_> = sentence.iter().collect();
-    let mut out = Vec::new();
-    for i in 0..tokens.len().saturating_sub(1) {
-        let bs = tokens[i].span().end().byte;
-        let be = tokens[i + 1].span().start().byte;
-        let gap = sentence.slice(bs, be);
-        if gap.is_empty() || !gap.chars().all(char::is_whitespace) || gap.contains('\n') {
-            continue;
-        }
-        let next = tokens[i + 1].word().as_str();
-        let id = if next.starts_with('\u{61f}') {
-            Some("ARABIC_QM_WHITESPACE")
-        } else if next.starts_with('\u{61b}') {
-            Some("ARABIC_SC_WHITESPACE")
-        } else {
-            None
-        };
-        if let Some(id) = id {
-            let cs = tokens[i].span().end().char;
-            let ce = tokens[i + 1].span().start().char;
-            out.push(Suggestion::new(
-                id.to_string(),
-                "Whitespace before punctuation.".to_string(),
-                Span::new(bs..be, cs..ce),
-                vec![next.chars().take(1).collect()],
             ));
         }
     }
@@ -1122,39 +927,6 @@ fn text_cfg(lang: &str) -> Option<TextCfg> {
             comma: cws,
             comma_close_bracket: "",
             comma_open_bracket: "",
-        },
-        // km flags every unpaired bracket/quote (glued or not) and has no
-        // comma-whitespace family
-        "km" => TextCfg {
-            unp: Some(UnpairedCfg {
-                brackets: true,
-                quotes: true,
-                guillemets: false,
-                bracket_id: "KM_UNPAIRED_BRACKETS",
-                quote_id: "KM_UNPAIRED_BRACKETS",
-                glued_only: false,
-            }),
-            dbl: "",
-            ws: false,
-            comma: "",
-            comma_close_bracket: "",
-            comma_open_bracket: "",
-        },
-        // ar: bracket-whitespace reports under the Arabic id
-        "ar" => TextCfg {
-            unp: Some(UnpairedCfg {
-                brackets: true,
-                quotes: true,
-                guillemets: false,
-                bracket_id: "UNPAIRED_BRACKETS",
-                quote_id: "UNPAIRED_BRACKETS",
-                glued_only: true,
-            }),
-            dbl: "ARABIC_DOUBLE_PUNCTUATION",
-            ws: true,
-            comma: cws,
-            comma_close_bracket: "ARABIC_SC_WHITESPACE",
-            comma_open_bracket: "ARABIC_SC_WHITESPACE",
         },
         // gl: ws before basic punctuation is SPACE_BEFORE_PUNCTUATION, no
         // check after '('

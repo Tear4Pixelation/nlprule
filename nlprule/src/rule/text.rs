@@ -10,7 +10,11 @@ use once_cell::sync::Lazy;
 struct Config {
     /// `CommaWhitespaceRule`, and whether it checks the space around quotes
     comma_whitespace: Option<bool>,
+    /// The subclasses of `CommaWhitespaceRule` for other characters than the comma: their IDs and characters
+    other_commas: &'static [(&'static str, &'static str)],
     double_punctuation: bool,
+    /// `MultipleWhitespaceRule`
+    multiple_whitespace: bool,
     word_repeat: bool,
     /// `GenericUnpairedBracketsRule`: its ID and the pairs
     brackets: Option<(&'static str, &'static [(&'static str, &'static str)])>,
@@ -38,7 +42,9 @@ impl Config {
     fn of(language: &str) -> Option<Self> {
         let config = Config {
             comma_whitespace: Some(true),
+            other_commas: &[],
             double_punctuation: true,
+            multiple_whitespace: true,
             word_repeat: false,
             brackets: None,
             french_whitespace: false,
@@ -239,6 +245,30 @@ impl Config {
                 )),
                 ..config
             },
+            "ar" => Config {
+                other_commas: &[
+                    ("ARABIC_COMMA_PARENTHESIS_WHITESPACE", "،"), ("ARABIC_QM_WHITESPACE", "؟"),
+                    ("ARABIC_SC_WHITESPACE", "؛"),
+                ],
+                word_repeat: true,
+                brackets: Some((
+                    "UNPAIRED_BRACKETS",
+                    &[("[", "]"), ("(", ")"), ("{", "}"), ("«", "»"), ("﴾", "﴿"), ("\"", "\""), ("'", "'")],
+                )),
+                ..config
+            },
+            "km" => Config {
+                comma_whitespace: None,
+                double_punctuation: false,
+                multiple_whitespace: false,
+                word_repeat: true,
+                brackets: Some((
+                    "KM_UNPAIRED_BRACKETS",
+                    &[("[", "]"), ("(", ")"), ("{", "}"), ("“", "”"), ("\"", "\""), ("'", "'"), ("«", "»")],
+                )),
+                sentence_whitespace: false,
+                ..config
+            },
             _ => return None,
         })
     }
@@ -256,7 +286,7 @@ pub(crate) fn ids(language: Option<&str>) -> Vec<&'static str> {
         None => return Vec::new(),
     };
     let rules = [
-        (true, "WHITESPACE_RULE"),
+        (config.multiple_whitespace, "WHITESPACE_RULE"),
         (config.sentence_whitespace, sentence_whitespace_id(language)),
         (config.comma_whitespace.is_some(), "COMMA_PARENTHESIS_WHITESPACE"),
         (config.double_punctuation, double_punctuation_id(language)),
@@ -268,6 +298,7 @@ pub(crate) fn ids(language: Option<&str>) -> Vec<&'static str> {
         (config.english_articles, "EN_A_VS_AN"),
     ];
     let mut ids: Vec<_> = rules.iter().filter(|(is_used, _)| *is_used).map(|(_, id)| *id).collect();
+    ids.extend(config.other_commas.iter().map(|(id, _)| *id));
     ids.extend(config.brackets.map(|(id, _)| id));
     ids.extend(config.quotes.map(|(id, _)| id));
     ids
@@ -283,6 +314,7 @@ fn sentence_whitespace_id(language: Option<&str>) -> &'static str {
 fn double_punctuation_id(language: Option<&str>) -> &'static str {
     match language {
         Some("de") => "DE_DOUBLE_PUNCTUATION",
+        Some("ar") => "ARABIC_DOUBLE_PUNCTUATION",
         _ => "DOUBLE_PUNCTUATION",
     }
 }
@@ -373,10 +405,14 @@ pub(crate) fn apply(sentence: &Sentence, language: Option<&str>) -> Vec<Suggesti
 
     let mut matches = Vec::new();
     if let Some(checks_quotes) = config.comma_whitespace {
-        comma_whitespace(&parts, checks_quotes, language, &mut matches);
+        comma_whitespace(&parts, ("COMMA_PARENTHESIS_WHITESPACE", ","), checks_quotes, language, &mut matches);
+    }
+    for rule in config.other_commas {
+        comma_whitespace(&parts, *rule, true, language, &mut matches);
     }
     if config.double_punctuation {
-        double_punctuation(&words, double_punctuation_id(language), &mut matches);
+        let comma = if language == Some("ar") { "،" } else { "," };
+        double_punctuation(&words, double_punctuation_id(language), comma, &mut matches);
     }
     if config.word_repeat {
         word_repeat(&words, language.unwrap_or(""), &mut matches);
@@ -393,7 +429,9 @@ pub(crate) fn apply(sentence: &Sentence, language: Option<&str>) -> Vec<Suggesti
     if config.inverted_marks {
         inverted_marks(&words, &mut matches);
     }
-    multiple_whitespace(&parts, &mut matches);
+    if config.multiple_whitespace {
+        multiple_whitespace(&parts, &mut matches);
+    }
     matches
 }
 
@@ -428,7 +466,14 @@ fn has_digit(text: &str) -> bool {
 }
 
 /// `CommaWhitespaceRule`
-fn comma_whitespace(parts: &[Part], checks_quotes: bool, language: Option<&str>, matches: &mut Vec<Suggestion>) {
+/// `CommaWhitespaceRule`, for the character which is used as comma
+fn comma_whitespace(
+    parts: &[Part],
+    (id, comma): (&str, &str),
+    checks_quotes: bool,
+    language: Option<&str>,
+    matches: &mut Vec<Suggestion>,
+) {
     static DOMAIN: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)\A(com|org|net|int|edu|gov|mil|[a-z]{2})\z".into()));
     static FILE_EXTENSION: Lazy<Regex> = Lazy::new(|| Regex::new(r"\A([a-z]{3,4}|[A-Z]{3,4}|ai|mp[34]|MP[34])(-.+)?\z".into()));
     let is_quote = |text: &str| matches!(text, "'" | "\"" | "’" | "”" | "“" | "«" | "»");
@@ -446,28 +491,28 @@ fn comma_whitespace(parts: &[Part], checks_quotes: bool, language: Option<&str>,
             found = Some(("There should be no space after this.", previous.to_string()));
         } else if part.is_whitespace && is_quote(previous) && checks_quotes && before_previous == " " {
             matches.push(suggestion(
-                "COMMA_PARENTHESIS_WHITESPACE",
+                id,
                 "There should not be a space on both sides of a quote.",
                 parts[i - 2].start,
                 part.end,
                 vec![format!("{} ", previous), format!(" {}", previous)],
             ));
         } else if !part.is_whitespace
-            && previous == ","
+            && previous == comma
             && !is_quote(part.text)
             && !matches!(part.text, "-" | ",")
             && !has_digit(before_previous)
             && !has_digit(part.text)
             && before_previous != ","
         {
-            found = Some(("Put a space after the comma.", format!(", {}", part.text)));
+            found = Some(("Put a space after the comma.", format!("{} {}", comma, part.text)));
         } else if after_space {
             match part.text {
                 ")" => found = Some(("There should be no space before this.", ")".to_string())),
-                "," if next != "," => {
+                text if text == comma && next != comma => {
                     let is_glued = parts.get(i + 1).map_or(false, |next| !next.is_whitespace);
-                    let replacement = if is_glued { ", " } else { "," };
-                    found = Some(("Put a space after the comma, but not before the comma.", replacement.to_string()));
+                    let replacement = format!("{}{}", comma, if is_glued { " " } else { "" });
+                    found = Some(("Put a space after the comma, but not before the comma.", replacement));
                 }
                 "." => {
                     let is_name = part.token.map_or(false, |token| {
@@ -491,7 +536,7 @@ fn comma_whitespace(parts: &[Part], checks_quotes: bool, language: Option<&str>,
 
         if let Some((message, replacement)) = found.filter(|_| !part.is_immunized() && !is_exception) {
             matches.push(suggestion(
-                "COMMA_PARENTHESIS_WHITESPACE",
+                id,
                 message,
                 parts[i - 1].start,
                 part.end,
@@ -504,7 +549,7 @@ fn comma_whitespace(parts: &[Part], checks_quotes: bool, language: Option<&str>,
 }
 
 /// `DoublePunctuationRule`
-fn double_punctuation(words: &[&Part], id: &str, matches: &mut Vec<Suggestion>) {
+fn double_punctuation(words: &[&Part], id: &str, comma: &str, matches: &mut Vec<Suggestion>) {
     let text = |index: Option<usize>| index.and_then(|index| words.get(index)).map_or("", |word| word.text);
     let (mut dots, mut commas) = (0, 0);
 
@@ -514,7 +559,7 @@ fn double_punctuation(words: &[&Part], id: &str, matches: &mut Vec<Suggestion>) 
                 dots += 1;
                 commas = 0;
             }
-            "," => {
+            text if text == comma => {
                 commas += 1;
                 dots = 0;
             }
@@ -531,9 +576,9 @@ fn double_punctuation(words: &[&Part], id: &str, matches: &mut Vec<Suggestion>) 
         {
             dots = 0;
             vec![".".to_string(), "…".to_string()]
-        } else if commas == 2 && next != "," {
+        } else if commas == 2 && next != comma {
             commas = 0;
-            vec![",".to_string()]
+            vec![comma.to_string()]
         } else {
             continue;
         };
@@ -574,6 +619,13 @@ fn word_repeat(words: &[&Part], language: &str, matches: &mut Vec<Suggestion>) {
             if language == "uk" && previous.text == "І" && word.text == "і" {
                 replacements.push("I і".to_string());
             }
+            if language == "km" {
+                replacements = vec![
+                    format!("{} {}", previous.text, word.text),
+                    previous.text.to_string(),
+                    format!("{}ៗ", previous.text),
+                ];
+            }
             matches.push(suggestion(
                 crate::builtins::repeat_rule_id(Some(language)),
                 "Possible typo: you repeated a word",
@@ -611,6 +663,9 @@ fn is_wanted_repetition(words: &[&Part], i: usize, language: &str) -> bool {
                 || (is_after_hyphen && is_pronoun)
                 || is_species
         }
+        "ar" => previous.text == word.text && matches!(word.text, "خطوة" | "رويدا"),
+        // the parts are only separated by invisible spaces
+        "km" => word.token.map_or(false, |token| token.has_space_before()),
         "ru" => is_russian_repetition(previous.text, word.text),
         "uk" => is_ukrainian_repetition(words, i),
         _ => false,
