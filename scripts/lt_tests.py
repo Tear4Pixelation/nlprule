@@ -28,14 +28,20 @@ tests = repository / "languagetool-language-modules/de/src/test/java/org/languag
 
 
 def sentences(source):
+    method = ""
     for line in source.splitlines():
         code = line.strip()
         if code.startswith("//"):
             continue
+        method = code if code.startswith("public void") else method
+        # one element of a list which a loop checks
+        listed = "correct" in method.lower() and re.match(STRING + r"\s*(,|//|$)", code)
         call = re.match(r"(assertGood|assertBad|assertCorrect|assertIncorrect|assertWrong)\(" + STRING, code)
         simple = re.match(r"assertEquals\((\d), rule\.match\(.*?getAnalyzedSentence\(" + STRING, code)
         if call:
             yield call[2].replace('\\"', '"'), call[1] in ("assertGood", "assertCorrect")
+        elif listed:
+            yield listed[1].replace('\\"', '"'), "WithCorrect" in method
         elif simple:
             yield simple[2].replace('\\"', '"'), simple[1] == "0"
 

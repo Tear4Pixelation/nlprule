@@ -5,6 +5,8 @@
 
 mod agreement;
 mod case;
+mod chunker;
+mod subject_verb_agreement;
 mod verb_agreement;
 
 use super::engine::composition::MatchSentence;
@@ -31,6 +33,7 @@ pub(crate) fn apply(sentence: &Sentence, resources: Resources) -> Vec<Suggestion
     let mut suggestions = agreement::noun_phrases(sentence, &words, resources);
     suggestions.extend(agreement::sentence_start(sentence, &words, resources));
     suggestions.extend(verb_agreement::apply(sentence, &words, resources));
+    suggestions.extend(subject_verb_agreement::apply(sentence, &words, resources));
     suggestions.extend(case::apply(sentence, &words, resources));
     suggestions
 }
