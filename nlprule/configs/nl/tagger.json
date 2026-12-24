@@ -1,6 +1,7 @@
 {
     "use_compound_split_heuristic": false,
     "always_add_lower_tags": true,
+    "ignore_emphasis": true,
     "extra_tags": [
         "AHL:OPN",
         "AWZ:EKV:HET",

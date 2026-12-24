@@ -6,7 +6,7 @@
 //! stored once per language (on [crate::rules::Rules]), mirroring how LT
 //! keeps these as static instances in the filter classes.
 
-use super::compound;
+use super::{compound, dutch};
 use crate::utils::{automaton::Node, dictionary::Dictionary, regex::Regex};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -17,6 +17,8 @@ const FIRST_UPPER: u8 = 0x40;
 /// Any other casings follow after the first byte of the value, separated by a tab, e.g. "iPhone".
 const OTHER: u8 = 0x20;
 const FREQUENCY: u8 = 0x1f;
+/// The smallest frequency of words which are often used.
+const FREQUENT: u8 = 12;
 
 /// Flags of a word which are stored in an optional second byte. The largest value is less than any character.
 /// The word can be the last part of a compound.
@@ -35,6 +37,8 @@ pub struct SpellerDict {
     words: Dictionary,
     /// Lowercased parts of compounds with their flags, see [compound]. Most such words are not in the vocabulary.
     compound_parts: Dictionary,
+    /// Whether the compounds are Dutch ones, with other flags of the parts, see [dutch].
+    is_dutch: bool,
     /// Words which are wrong even if their parts are known.
     prohibited: Dictionary,
     prohibited_starts: Vec<String>,
@@ -92,7 +96,13 @@ impl SpellerDict {
     pub(crate) fn new<'a>(
         words: impl Iterator<Item = (&'a str, u8, u8)>,
         compound_parts: &HashMap<String, u8>,
+        is_dutch: bool,
     ) -> Self {
+        /// Corrections of words with a higher frequency need it.
+        const MAX_COMPOUND_FREQUENCY: u8 = 5;
+        use rayon::prelude::*;
+        // compounds which look like a mistake in a frequent word have to be in the vocabulary
+        let mut frequent = SpellerDict::default();
         #[derive(Default)]
         struct Entry {
             value: u8,
@@ -118,18 +128,27 @@ impl SpellerDict {
             }
         }
 
+        if is_dutch {
+            let words = entries.iter().filter(|(_, entry)| entry.value & FREQUENCY >= FREQUENT);
+            frequent.words = Dictionary::new(words.map(|(word, entry)| (word.clone(), vec![entry.value & !OTHER])));
+        }
         if !compound_parts.is_empty() {
+            let flags = |part: &str| compound_parts.get(part).copied().unwrap_or(0);
+            let is_last = |part: &str| entries.get(part).map_or(false, |entry| entry.flags & COMPOUND_END != 0);
             // all parts of a word which is left out are parts themselves
             let compounds: Vec<String> = entries
-                .iter()
+                .par_iter()
                 .filter(|(word, entry)| {
-                    entry.value == FIRST_UPPER
-                        && entry.flags & SPLIT_PART == 0
-                        && compound::is_compound(
-                            word,
-                            |part| compound_parts.get(part).copied().unwrap_or(0),
-                            |part| entries.get(part).map_or(false, |entry| entry.flags & COMPOUND_END != 0),
-                        )
+                    if is_dutch {
+                        !frequent.is_like_frequent_word(word)
+                            && entry.value & !FREQUENCY == LOWER
+                            && entry.value & FREQUENCY <= MAX_COMPOUND_FREQUENCY
+                            && dutch::is_compound(word, &|part| flags(part) & dutch::START != 0, &is_last)
+                    } else {
+                        entry.value == FIRST_UPPER
+                            && entry.flags & SPLIT_PART == 0
+                            && compound::is_compound(word, flags, is_last)
+                    }
                 })
                 .map(|(word, _)| word.clone())
                 .collect();
@@ -148,7 +167,11 @@ impl SpellerDict {
         });
         SpellerDict {
             words: Dictionary::new(values),
-            compound_parts: Dictionary::new(compound_parts.iter().map(|(part, flags)| (part.clone(), vec![*flags]))),
+            // the first bit is needed to search for similar parts
+            compound_parts: Dictionary::new(
+                compound_parts.iter().map(|(part, flags)| (part.clone(), vec![*flags | LOWER])),
+            ),
+            is_dutch,
             ..Default::default()
         }
     }
@@ -221,6 +244,18 @@ impl SpellerDict {
     }
 
     fn is_compound(&self, word: &str) -> bool {
+        if self.is_dutch {
+            let lower = word.to_lowercase();
+            // "sovjetsoldaten" is in the vocabulary, but only in uppercase
+            return !self.words.contains_key(&lower)
+                && !self.is_like_frequent_word(&lower)
+                && (lower == word || capitalize(&lower) == word || word.to_uppercase() == word)
+                && dutch::is_compound(
+                    &lower,
+                    &|part| self.compound_flags(part) & dutch::START != 0,
+                    &|part| self.is_compound_end(part),
+                );
+        }
         if self.compound_parts.is_empty() || !word.chars().next().map_or(false, |first| first.is_uppercase()) {
             return false;
         }
@@ -229,12 +264,23 @@ impl SpellerDict {
             && compound::is_compound(&lower, |part| self.compound_flags(part), |part| self.is_compound_end(part))
     }
 
-    /// The flags of a lowercased part of compounds, see [compound].
-    pub(crate) fn compound_flags(&self, part: &str) -> u8 {
-        self.compound_parts.get(part).map_or(0, |value| value[0])
+    /// Whether the word has one edit less or more than a frequent one, like "helmaal".
+    fn is_like_frequent_word(&self, word: &str) -> bool {
+        self.search(word, 1, false).iter().any(|(_, frequency, _)| *frequency >= FREQUENT)
     }
 
-    fn is_compound_end(&self, part: &str) -> bool {
+    /// The flags of a lowercased part of compounds, see [compound] and [dutch].
+    pub(crate) fn compound_flags(&self, part: &str) -> u8 {
+        self.compound_parts.get(part).map_or(0, |value| value[0] & !LOWER)
+    }
+
+    /// Starts of Dutch compounds with one edit.
+    pub(crate) fn similar_starts(&self, start: &str) -> Vec<String> {
+        let found = self.search_in(&self.compound_parts, start, 1, false).into_iter().map(|(_, _, word)| word);
+        found.filter(|word| self.compound_flags(word) & dutch::START != 0).collect()
+    }
+
+    pub(crate) fn is_compound_end(&self, part: &str) -> bool {
         self.words.get(part).map_or(false, |value| split_value(&value).0 & COMPOUND_END != 0)
     }
 
@@ -322,8 +368,13 @@ impl SpellerDict {
         forms
     }
 
-    fn search(
+    fn search(&self, word: &str, max_distance: usize, ignore_diacritics: bool) -> Vec<(usize, u8, String)> {
+        self.search_in(&self.words, word, max_distance, ignore_diacritics)
+    }
+
+    fn search_in(
         &self,
+        words: &Dictionary,
         word: &str,
         max_distance: usize,
         ignore_diacritics: bool,
@@ -354,7 +405,7 @@ impl SpellerDict {
                 search.pairs.push((wrong.len(), right, ends));
             }
         }
-        if let Some(root) = self.words.root() {
+        if let Some(root) = words.root() {
             search.visit(root);
         }
         search.found
@@ -684,7 +735,7 @@ mod tests {
     #[test]
     fn known_words() {
         let words = [("Haus", 1), ("iPhone", 2), ("NATO", 3), ("gehen", 4), ("Weg", 1), ("weg", 9)];
-        let speller = SpellerDict::new(words.iter().map(|(word, frequency)| (*word, *frequency, 0)), &HashMap::new());
+        let speller = SpellerDict::new(words.iter().map(|(word, frequency)| (*word, *frequency, 0)), &HashMap::new(), false);
         for word in ["Haus", "HAUS", "iPhone", "NATO", "gehen", "Gehen", "weg", "Weg"].iter() {
             assert!(speller.is_known(word), "{}", word);
         }
@@ -698,7 +749,7 @@ mod tests {
     fn compounds() {
         let words = ["Haus", "Tür", "Schlüssel", "Haustür", "Haustürschlüssel", "Hausschuh"];
         let parts = ["haus", "tür"].iter().map(|part| (part.to_string(), compound::START | compound::MIDDLE)).collect();
-        let speller = SpellerDict::new(words.iter().map(|word| (*word, 0, COMPOUND_END)), &parts);
+        let speller = SpellerDict::new(words.iter().map(|word| (*word, 0, COMPOUND_END)), &parts, false);
         assert!(speller.words.contains_key("hausschuh"));
         assert!(!speller.words.contains_key("haustür") && !speller.words.contains_key("haustürschlüssel"));
         for word in words.iter().chain(&["Hausschlüssel", "HAUSTÜR"]) {
@@ -713,14 +764,14 @@ mod tests {
     fn usual_mistakes() {
         let words = [("Straße", 0), ("Straßen", 9), ("Stress", 9)];
         let mut speller =
-            SpellerDict::new(words.iter().map(|(word, frequency)| (*word, *frequency, 0)), &HashMap::new());
+            SpellerDict::new(words.iter().map(|(word, frequency)| (*word, *frequency, 0)), &HashMap::new(), false);
         speller.replacement_pairs = vec![("ss".to_string(), "ß".to_string())];
         assert_eq!(speller.suggest("Strasse", 2), ["Straße", "Straßen", "Stress"]);
     }
 
     #[test]
     fn flags_and_other_casings() {
-        let speller = SpellerDict::new([("iPhone", 3, LISTED), ("IPhone", 1, 0)].iter().copied(), &HashMap::new());
+        let speller = SpellerDict::new([("iPhone", 3, LISTED), ("IPhone", 1, 0)].iter().copied(), &HashMap::new(), false);
         assert!(speller.is_known("iPhone") && speller.is_known("IPhone") && !speller.is_known("iphone"));
         assert_eq!(speller.listed_start("iPhonehülle"), "iPhone".len());
     }
@@ -737,7 +788,7 @@ mod tests {
             ("the", 20),
             ("toe", 1),
         ];
-        let speller = SpellerDict::new(words.iter().map(|(word, frequency)| (*word, *frequency, 0)), &HashMap::new());
+        let speller = SpellerDict::new(words.iter().map(|(word, frequency)| (*word, *frequency, 0)), &HashMap::new(), false);
         assert_eq!(speller.find_similar("Hauss", 1), ["Haus"]);
         assert_eq!(speller.find_similar("aus", 1), ["Maus", "Haus"]);
         assert_eq!(speller.find_similar("teh", 1), ["the"]);

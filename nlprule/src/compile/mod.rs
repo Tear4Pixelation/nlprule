@@ -167,6 +167,14 @@ pub fn compile(
         paths.do_not_synthesize_path.clone(),
     ];
 
+    // the compounds of other languages are only looked up by the speller
+    let compound_starts: std::collections::HashSet<String> = if lang_code.trim() == "nl" {
+        let compounds = fs::read_to_string(paths.speller_wordlist_path.with_file_name("compounds.txt"))?;
+        compounds.lines().filter_map(|line| Some(line.strip_prefix("starts\t")?.to_string())).collect()
+    } else {
+        Default::default()
+    };
+
     info!("Creating tagger and morphological synthesizer.");
     let (tagger, synthesizer) = rayon::join(
         || {
@@ -178,9 +186,17 @@ pub fn compile(
                 // only the Polish dictionary has several tags in one entry, in the others "+" is a part of tags
                 lang_code.trim() == "pl",
                 &rule_tags,
+                &compound_starts,
             )
         },
-        || crate::rule::synthesizer::from_dumps(&paths.synth_dump_path, &manual_synth_paths, synth_kind),
+        || {
+            crate::rule::synthesizer::from_dumps(
+                &paths.synth_dump_path,
+                &manual_synth_paths,
+                synth_kind,
+                &compound_starts,
+            )
+        },
     );
     let (tagger, words) = tagger?;
 
@@ -251,6 +267,13 @@ pub fn compile(
     Ok(())
 }
 
+/// The tags of the last parts of compounds: nouns in Dutch
+pub(crate) fn compound_tags(tag_ids: &std::collections::HashMap<&str, u16>) -> Vec<u16> {
+    let mut tags: Vec<u16> = tag_ids.iter().filter(|(tag, _)| tag.starts_with("ZNW")).map(|(_, id)| *id).collect();
+    tags.sort_unstable();
+    tags
+}
+
 /// The tags which the disambiguation rules give to words
 fn added_tags(disambiguation: &str) -> Vec<String> {
     let regex = crate::utils::regex::Regex::new(r#"<wd\b[^>]*?\bpos="([^"]*)"|<disambig\s+postag="([^"]*)"\s*/?>"#.into());
@@ -272,6 +295,7 @@ fn build_filter_data(
 ) -> crate::rule::filter_data::FilterData {
     use crate::rule::{
         compound::{MIDDLE, START},
+        dutch,
         filter_data::*,
     };
     use std::collections::HashMap;
@@ -302,12 +326,19 @@ fn build_filter_data(
         let mut compound_parts: HashMap<String, u8> = HashMap::new();
         for (list, part) in read("compounds.txt").lines().filter_map(|line| line.split_once('\t')) {
             match list {
+                "starts" if lang_code == "nl" => *compound_parts.entry(part.to_string()).or_default() |= dutch::START,
+                "hyphen_starts" => *compound_parts.entry(part.to_string()).or_default() |= dutch::HYPHEN_START,
+                "directions" => *compound_parts.entry(part.to_string()).or_default() |= dutch::DIRECTION,
+                "abbreviations" => {
+                    *compound_parts.entry(part.to_uppercase()).or_default() |= dutch::WRONG_ABBREVIATION;
+                    *compound_parts.entry(part.to_string()).or_default() |= dutch::ABBREVIATION;
+                }
                 "starts" => *compound_parts.entry(part.to_lowercase()).or_default() |= START,
                 "middles" => *compound_parts.entry(part.to_lowercase()).or_default() |= MIDDLE,
                 _ => {}
             }
         }
-        let mut speller = SpellerDict::new(words, &compound_parts);
+        let mut speller = SpellerDict::new(words, &compound_parts, lang_code == "nl");
         speller.set_replacement_pairs(&read("replacement_pairs.txt"));
         speller.set_corrections(&read("corrections.txt"));
         speller.prohibit(read("prohibit.txt").lines());

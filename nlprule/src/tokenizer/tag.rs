@@ -192,6 +192,9 @@ pub(crate) struct TaggerLangOptions {
     /// lookup (LT's `ArabicTagger.additionalTags`).
     #[serde(default)]
     pub arabic_stemming: bool,
+    /// Whether accents can show emphasis, as in the Dutch "één". They are ignored if the word has no tags with them.
+    #[serde(default)]
+    pub ignore_emphasis: bool,
 }
 
 impl Default for TaggerLangOptions {
@@ -200,6 +203,7 @@ impl Default for TaggerLangOptions {
             use_compound_split_heuristic: false,
             always_add_lower_tags: false,
             arabic_stemming: false,
+            ignore_emphasis: false,
             extra_tags: Vec::new(),
             retain_last: false,
         }
@@ -380,6 +384,7 @@ impl Tagger {
         let readings: Vec<_> = self
             .readings
             .get(word)
+            .into_iter()
             .map(|(lemma, pos)| (lemma, PosIdInt(pos)))
             .collect();
 
@@ -509,7 +514,8 @@ impl Tagger {
             Some(WordIdInt::EMPTY)
         } else if let Some(id) = self.word_ids.get(&text) {
             Some(WordIdInt::from_bytes(&id))
-        } else if self.readings.contains(&text) {
+        // compounds which are not stored can be in a set
+        } else if self.readings.is_stored(&text) {
             Some(WordIdInt::IN_NO_SET)
         } else {
             None
@@ -519,7 +525,7 @@ impl Tagger {
 
     /// Whether the word is in the dictionary.
     pub fn is_known(&self, word: &str) -> bool {
-        self.id_word(word.into()).1.is_some()
+        self.id_word(word.into()).1.is_some() || self.readings.contains(word)
     }
 
     /// Get the tags and lemmas (as [WordData]) for the given word.
@@ -555,6 +561,12 @@ impl Tagger {
             prefix: None,
             skip_verbs: false,
         };
+
+        if self.lang_options.ignore_emphasis && tags.tag_iter.len() == 0 {
+            if let Some(plain) = super::dutch::without_emphasis(word) {
+                tags.tag_iter = self.get_strict_tags(&plain, AddLower::IfEmpty);
+            }
+        }
 
         // compound splitting heuristic, seems to work reasonably well
         if use_compound_split_heuristic && tags.tag_iter.len() == 0 {

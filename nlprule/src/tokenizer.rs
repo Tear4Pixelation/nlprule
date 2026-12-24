@@ -22,6 +22,7 @@ use std::{
 
 pub mod ar_stem;
 pub mod chunk;
+pub(crate) mod dutch;
 pub mod cjk;
 pub mod multiword;
 pub mod tag;

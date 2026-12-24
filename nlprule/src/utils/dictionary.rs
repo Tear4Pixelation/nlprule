@@ -80,6 +80,42 @@ pub(crate) struct Inflections {
     classes: Vec<Vec<(u32, u16)>>,
     /// Number of bytes to remove from the end of the word (all if there are fewer), and what to append instead.
     edits: Vec<(u16, String)>,
+    /// First parts of compounds. Compounds are not stored if their forms follow from those of the last part.
+    compound_starts: Dictionary,
+    /// The tags which the last part of a compound can have.
+    compound_tags: Vec<u16>,
+}
+
+/// The shortest parts of a compound, in characters.
+const MIN_START_LENGTH: usize = 3;
+const MIN_END_LENGTH: usize = 4;
+
+/// The forms of a compound: those of the longest last part which has any, after the first part.
+fn compound_forms(
+    word: &str,
+    is_start: &impl Fn(&str) -> bool,
+    is_tag: &impl Fn(u16) -> bool,
+    stored: &impl Fn(&str) -> Vec<(String, u16)>,
+) -> Vec<(String, u16)> {
+    let count = word.chars().count();
+    for (i, (index, _)) in word.char_indices().enumerate().skip(MIN_START_LENGTH) {
+        if i + MIN_END_LENGTH > count {
+            break;
+        }
+        let (start, end) = word.split_at(index);
+        if !is_start(start) {
+            continue;
+        }
+        let mut forms = stored(end);
+        if forms.is_empty() {
+            forms = compound_forms(end, is_start, is_tag, stored);
+        }
+        forms.retain(|(_, tag)| is_tag(*tag));
+        if !forms.is_empty() {
+            return forms.into_iter().map(|(form, tag)| (format!("{}{}", start, form), tag)).collect();
+        }
+    }
+    Vec::new()
 }
 
 impl Inflections {
@@ -90,19 +126,38 @@ impl Inflections {
 
     /// Whether there is any form of the word.
     pub fn contains(&self, word: &str) -> bool {
+        self.is_stored(word) || !self.get(word).is_empty()
+    }
+
+    /// Whether the word itself is stored, so it is no compound of other words.
+    pub fn is_stored(&self, word: &str) -> bool {
         self.words.contains_key(word)
     }
 
     /// The forms of the word and their tags, in their original order.
-    pub fn get<'a>(&'a self, word: &'a str) -> impl ExactSizeIterator<Item = (String, u16)> + 'a {
+    pub fn get(&self, word: &str) -> Vec<(String, u16)> {
+        let forms = self.get_stored(word);
+        if !forms.is_empty() || self.compound_starts.is_empty() {
+            return forms;
+        }
+        compound_forms(
+            word,
+            &|start| self.compound_starts.contains_key(start),
+            &|tag| self.compound_tags.contains(&tag),
+            &|end| self.get_stored(end),
+        )
+    }
+
+    fn get_stored(&self, word: &str) -> Vec<(String, u16)> {
         let class = self.words.get(word).map_or(&[][..], |class| {
             self.classes[decode_number(&class) as usize].as_slice()
         });
-        class.iter().map(move |(edit, tag)| {
+        let form = |(edit, tag): &(u32, u16)| {
             let (cut, suffix) = &self.edits[*edit as usize];
             let kept = word.len().saturating_sub(*cut as usize);
             (format!("{}{}", &word[..kept], suffix), *tag)
-        })
+        };
+        class.iter().map(form).collect()
     }
 }
 
@@ -128,7 +183,7 @@ mod build {
     use super::*;
     use crate::utils::automaton::build::{Builder, FastHashMap};
     use rayon::prelude::*;
-    use std::convert::TryFrom;
+    use std::{collections::HashSet, convert::TryFrom};
 
     /// Encodes a number, small ones as only one byte. No encoded number is the start of another one.
     fn encode_number(number: u32) -> Vec<u8> {
@@ -184,6 +239,86 @@ mod build {
     }
 
     impl Inflections {
+        /// Like [Inflections::new], but leaves out compounds if they consist of a start and another word, and this
+        /// word gives them the same tags.
+        ///
+        /// # Arguments
+        /// * `tags`: The tags which the last part of a compound can have.
+        /// * `keeps_forms`: Whether the forms have to follow from the last part too, unless the compound is its only
+        /// form. Without this, only the tags have to be the same.
+        pub fn with_compounds(
+            entries: &[(&str, &str, u16)],
+            starts: &HashSet<String>,
+            tags: Vec<u16>,
+            keeps_forms: bool,
+        ) -> Self {
+            if starts.is_empty() {
+                return Self::new(entries);
+            }
+            let mut words: Vec<&[(&str, &str, u16)]> = Vec::new();
+            let mut rest = entries;
+            while let Some((word, _, _)) = rest.first() {
+                let end = rest.iter().position(|(other, _, _)| other != word).unwrap_or(rest.len());
+                words.push(&rest[..end]);
+                rest = &rest[end..];
+            }
+            let by_word: FastHashMap<&str, usize> = words.iter().enumerate().map(|(i, word)| (word[0].0, i)).collect();
+            let all_forms: HashSet<&str> = if keeps_forms {
+                entries.iter().filter(|(_, _, tag)| tags.contains(tag)).map(|(_, form, _)| *form).collect()
+            } else {
+                HashSet::new()
+            };
+            // the last parts are shorter, so it is already known whether they are stored
+            let mut lengths: Vec<usize> = (0..words.len()).collect();
+            lengths.sort_by_key(|i| words[*i][0].0.len());
+            let mut is_stored = vec![true; words.len()];
+            for same_length in lengths.chunk_by(|a, b| words[*a][0].0.len() == words[*b][0].0.len()) {
+                let follows = |i: &usize| {
+                    let forms = compound_forms(
+                        words[*i][0].0,
+                        &|start| starts.contains(start),
+                        &|tag| tags.contains(&tag),
+                        &|end| match by_word.get(end) {
+                            Some(i) if is_stored[*i] => {
+                                words[*i].iter().map(|(_, form, tag)| (form.to_string(), *tag)).collect()
+                            }
+                            _ => Vec::new(),
+                        },
+                    );
+                    let has_tags = |all: &[u16], other: &[u16]| all.iter().all(|tag| other.contains(tag));
+                    let expected: Vec<u16> = words[*i].iter().map(|(_, _, tag)| *tag).collect();
+                    let found: Vec<u16> = forms.iter().map(|(_, tag)| *tag).collect();
+                    let has_forms = || {
+                        words[*i].iter().all(|(_, form, tag)| {
+                            forms.iter().any(|(other, other_tag)| form == other && tag == other_tag)
+                        })
+                    };
+                    let is_only_form = || {
+                        let word = words[*i][0].0;
+                        let mut splits = word.char_indices().map(|(index, _)| word.split_at(index));
+                        words[*i].iter().all(|(word, form, _)| word == form)
+                            && splits.any(|(start, end)| starts.contains(start) && all_forms.contains(end))
+                    };
+                    if keeps_forms {
+                        has_forms() || is_only_form()
+                    } else {
+                        !forms.is_empty() && has_tags(&expected, &found) && has_tags(&found, &expected)
+                    }
+                };
+                let left_out: Vec<usize> = same_length.par_iter().copied().filter(follows).collect();
+                for i in left_out {
+                    is_stored[i] = false;
+                }
+            }
+            let stored = words.iter().zip(&is_stored).filter(|(_, is_stored)| **is_stored);
+            let stored: Vec<_> = stored.flat_map(|(word, _)| word.iter().copied()).collect();
+            Inflections {
+                compound_starts: Dictionary::new(starts.iter().map(|start| (start.clone(), vec![1]))),
+                compound_tags: tags,
+                ..Self::new(&stored)
+            }
+        }
+
         /// Builds the inflections from words with one of their forms and its tag. All forms of a word have to follow
         /// each other.
         pub fn new(entries: &[(&str, &str, u16)]) -> Self {
@@ -241,6 +376,7 @@ mod build {
                 words: Dictionary(builder.finish()),
                 classes,
                 edits,
+                ..Default::default()
             }
         }
     }
@@ -275,10 +411,31 @@ mod build {
             };
             let inflections = Inflections::new(&entries);
             for (word, forms) in &words {
-                assert_eq!(inflections.get(word).collect::<Vec<_>>(), to_owned(forms));
+                assert_eq!(inflections.get(word), to_owned(forms));
             }
             assert_eq!(inflections.get("geh").len(), 0);
             assert_eq!(inflections.classes.len(), 5);
+        }
+
+        #[test]
+        fn compounds() {
+            let entries = [
+                ("deur", "deur", 1),
+                ("deuren", "deur", 2),
+                ("deuren", "deuren", 3),
+                ("huisdeur", "huisdeur", 1),
+                ("huisdeuren", "huisdeuren", 2),
+                ("huisgeld", "huisgeld", 1),
+                ("voordeuren", "voordeur", 3),
+            ];
+            let starts = ["huis", "voor"].iter().map(|start| start.to_string()).collect();
+            let inflections = Inflections::with_compounds(&entries, &starts, vec![1, 2], false);
+            assert!(!inflections.is_stored("huisdeur") && !inflections.is_stored("huisdeuren"));
+            assert!(inflections.is_stored("huisgeld") && inflections.is_stored("voordeuren"));
+            assert_eq!(inflections.get("huisdeuren"), [("huisdeur".to_string(), 2)]);
+            assert_eq!(inflections.get("huisvoordeur"), [("huisvoordeur".to_string(), 1)]);
+            assert_eq!(inflections.get("voordeuren"), [("voordeur".to_string(), 3)]);
+            assert!(inflections.get("deurhuis").is_empty());
         }
 
         #[test]

@@ -80,6 +80,7 @@ impl Synthesizer {
             let forms = self.forms.get(lemma);
             results.extend(
                 forms
+                    .into_iter()
                     .filter(|(_, form_tag)| *form_tag as usize == tag)
                     .map(|(form, _)| form),
             );
@@ -229,6 +230,7 @@ mod build {
         synth_dump: &std::path::Path,
         manual: &[std::path::PathBuf],
         kind: SynthesizerKind,
+        compound_starts: &std::collections::HashSet<String>,
     ) -> Synthesizer {
         use rayon::prelude::*;
         use std::convert::TryFrom;
@@ -258,7 +260,8 @@ mod build {
                 }
                 entries.push((lemma, form, tag_id));
             }
-            synthesizer.forms = Inflections::new(&entries);
+            let compound_tags = crate::compile::compound_tags(&tag_ids);
+            synthesizer.forms = Inflections::with_compounds(&entries, compound_starts, compound_tags, true);
         }
 
         for path in manual {

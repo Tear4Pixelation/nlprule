@@ -43,8 +43,9 @@ DICTIONARIES = {
 
 # lists of additional words, in the directory of the language
 LISTS = ["spelling.txt", "ignore.txt"]
+LISTS += ["spelling/spelling.txt", "spelling/ignore.txt"]
 LISTS += [f"hunspell/{name}.txt" for name in ("spelling", "ignore", "spelling_custom", "spelling_merged")]
-PROHIBITED_LISTS = ["prohibit.txt", "hunspell/prohibit.txt", "hunspell/prohibit_custom.txt"]
+PROHIBITED_LISTS = ["prohibit.txt", "spelling/prohibit.txt", "hunspell/prohibit.txt", "hunspell/prohibit_custom.txt"]
 
 # German hunspell flags of stems which are not a word on their own
 GERMAN_PART_FLAGS = set("ohd")
@@ -60,6 +61,20 @@ GERMAN_COMPOUND_LISTS = {
     "other_prefixes.txt": "other_prefixes",
     "alt_neu.csv": "old_spelling",
 }
+
+# lists of LanguageTool's `CompoundAcceptor`, and their names in `filters/compounds.txt`
+DUTCH_COMPOUND_LISTS = {
+    "no_s": "starts",
+    "needs_s": "starts",
+    "part1_exceptions": "starts",
+    "always_needs_hyphen": "hyphen_starts",
+    "directions": "directions",
+    "acronym_exceptions": "abbreviations",
+}
+# shorter parts and rare starts mostly fit by accident
+DUTCH_MIN_START_LENGTH = 3
+DUTCH_MIN_END_LENGTH = 4
+DUTCH_MIN_START_COUNT = 10
 
 
 def expand_german(line, verb_forms):
@@ -206,6 +221,32 @@ def write_german_phrases(resources, build_dir, words, starts, middles, ends):
     (build_dir / "tags" / "multiwords.txt").write_text("".join(f"{phrase}\n" for phrase in unknown), encoding="utf-8")
 
 
+def write_dutch_compounds(resources, build_dir, frequencies):
+    """Writes the starts of compounds, and returns the words which can be the last part."""
+    nouns, words = set(), set(frequencies)
+    with (build_dir / "tags" / "output.dump").open(encoding="utf-8") as file:
+        for line in file:
+            word, _, tag = line.rstrip("\n").split("\t")
+            words.add(word)
+            if tag.startswith("ZNW"):
+                nouns.add(word)
+    counts = defaultdict(int)
+    for word in nouns:
+        for i in range(DUTCH_MIN_START_LENGTH, len(word) - DUTCH_MIN_END_LENGTH + 1):
+            start = word[:i]
+            if word[i:] in nouns and (start in words or start[-1] in "s-" and start[:-1] in words):
+                counts[start] += 1
+    acceptor = resources / "compound_acceptor"
+    lists = defaultdict(set)
+    lists["starts"] = {start for start, count in counts.items() if count >= DUTCH_MIN_START_COUNT}
+    for name, list_name in DUTCH_COMPOUND_LISTS.items():
+        lists[list_name].update(read_lines(acceptor / f"{name}.txt"))
+    lines = [f"{name}\t{word}\n" for name, parts in lists.items() for word in sorted(parts)]
+    (build_dir / "filters" / "compounds.txt").write_text("".join(lines), encoding="utf-8")
+    no_ends = set(read_lines(acceptor / "part2_exceptions.txt"))
+    return {word for word in nouns if len(word) >= DUTCH_MIN_END_LENGTH and word == word.lower()} - no_ends
+
+
 def make_speller_lists(lt_dir, build_dir, language):
     resources = lt_dir / "org" / "languagetool" / "resource" / language
     frequencies = {}
@@ -238,6 +279,10 @@ def make_speller_lists(lt_dir, build_dir, language):
     additional = [word for line in additional if not line.endswith("-*") for word in expand(line)]
     flags = {}
     wrong = set()
+    if language == "nl":
+        flags = dict.fromkeys(write_dutch_compounds(resources, build_dir, frequencies), "e")
+        # phrases are not words, see `tags/multiwords.txt`
+        additional = [word for word in additional if " " not in word]
     if language == "de":
         starts, middles, ends, wrong = read_german_parts(resources / "hunspell")
         lists = {"starts": starts, "middles": middles, "before_hyphen": before_hyphen}
