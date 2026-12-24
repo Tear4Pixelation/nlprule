@@ -2,7 +2,8 @@
 //!
 //! Equal endings of the strings are stored only once, so related entries take very little space. In contrast to the
 //! `fst` crate, which only finds equal endings in a cache of limited size, the automaton is always minimal, which makes a
-//! big difference for dictionaries. It is searched in its serialized form.
+//! big difference for dictionaries. It is searched as the bytes which are described here, and
+//! stored in files in an even smaller form, see [packed_automaton].
 //!
 //! ## Format
 //!
@@ -11,13 +12,58 @@
 //! the distance from the target to this node, and in the lowest bit whether this is the last edge of the node.
 //! The distance zero stands for the end of an entry. No entry can be the start of another entry.
 
+use super::packed_automaton;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(from = "PackedAutomaton", into = "PackedAutomaton")]
 pub(crate) struct Automaton {
-    #[serde(with = "serde_bytes")]
     bytes: Vec<u8>,
     root: u32,
+}
+
+/// How an automaton is stored in a file, see [packed_automaton].
+#[derive(Serialize, Deserialize)]
+struct PackedAutomaton {
+    nodes: u32,
+    #[serde(with = "serde_bytes")]
+    bytes: Vec<u8>,
+}
+
+impl From<Automaton> for PackedAutomaton {
+    fn from(automaton: Automaton) -> Self {
+        let nodes = automaton.node_count();
+        PackedAutomaton {
+            nodes: nodes as u32,
+            bytes: packed_automaton::pack(&automaton, nodes),
+        }
+    }
+}
+
+impl From<PackedAutomaton> for Automaton {
+    fn from(packed: PackedAutomaton) -> Self {
+        let (bytes, root) = packed_automaton::unpack(&packed.bytes, packed.nodes as usize);
+        Automaton { bytes, root }
+    }
+}
+
+/// Target of an edge at the end of an entry.
+pub(super) const END: u32 = u32::MAX;
+
+/// Appends a node with edges to these positions.
+pub(super) fn write_node(bytes: &mut Vec<u8>, edges: &[(u8, u32)]) {
+    let position = bytes.len() as u32;
+    for (index, (label, target)) in edges.iter().enumerate() {
+        bytes.push(*label);
+        let distance = if *target == END { 0 } else { position - target };
+        assert!(distance < 1 << 31);
+        let mut value = distance << 1 | (index + 1 == edges.len()) as u32;
+        while value >= 0x80 {
+            bytes.push(value as u8 | 0x80);
+            value >>= 7;
+        }
+        bytes.push(value as u8);
+    }
 }
 
 impl std::fmt::Debug for Automaton {
@@ -38,6 +84,20 @@ impl<'a> Iterator for Node<'a> {
     type Item = (u8, Option<Node<'a>>);
 
     fn next(&mut self) -> Option<Self::Item> {
+        let (label, target, _) = self.next_edge()?;
+        Some((label, Some(target).filter(|target| *target != END).map(|target| self.at(target))))
+    }
+}
+
+impl<'a> Node<'a> {
+    /// The node of the same automaton at this position.
+    pub(super) fn at(&self, position: u32) -> Node<'a> {
+        Node { bytes: self.bytes, start: position, position: Some(position) }
+    }
+
+    /// The label and the position of the target of the next edge, and whether it is the last one.
+    #[inline]
+    pub(super) fn next_edge(&mut self) -> Option<(u8, u32, bool)> {
         let mut position = self.position? as usize;
         let label = self.bytes[position];
         let mut value = 0;
@@ -51,20 +111,15 @@ impl<'a> Iterator for Node<'a> {
                 break;
             }
         }
-        self.position = Some(position as u32 + 1).filter(|_| value & 1 == 0);
+        let is_last = value & 1 == 1;
+        self.position = Some(position as u32 + 1).filter(|_| !is_last);
         let target = match value >> 1 {
-            0 => None,
-            distance => Some(Node {
-                bytes: self.bytes,
-                start: self.start - distance,
-                position: Some(self.start - distance),
-            }),
+            0 => END,
+            distance => self.start - distance,
         };
-        Some((label, target))
+        Some((label, target, is_last))
     }
-}
 
-impl<'a> Node<'a> {
     /// The node after reading the bytes.
     pub fn follow(self, bytes: &[u8]) -> Option<Node<'a>> {
         bytes.iter().try_fold(self, |mut node, byte| {
@@ -99,6 +154,21 @@ impl Automaton {
         self.bytes.is_empty()
     }
 
+    fn node_count(&self) -> usize {
+        let mut position = 0;
+        let mut count = 0;
+        while position < self.bytes.len() {
+            // the number after the label ends with the first byte below 0x80
+            let mut is_last = false;
+            while !is_last {
+                is_last = self.bytes[position + 1] & 1 == 1;
+                position += 2 + self.bytes[position + 1..].iter().take_while(|byte| **byte >= 0x80).count();
+            }
+            count += 1;
+        }
+        count
+    }
+
     /// The first node, if there are any entries.
     pub fn root(&self) -> Option<Node<'_>> {
         if self.is_empty() {
@@ -114,7 +184,7 @@ impl Automaton {
 
 #[cfg(any(feature = "compile", test))]
 pub(crate) mod build {
-    use super::Automaton;
+    use super::{write_node, Automaton, END};
     use std::collections::HashMap;
     use std::hash::{BuildHasherDefault, Hasher};
 
@@ -160,9 +230,6 @@ pub(crate) mod build {
             self.0 ^ self.0 >> 32
         }
     }
-
-    /// Target of an edge at the end of an entry.
-    const END: u32 = u32::MAX;
 
     /// Builds an [Automaton] from entries in ascending order.
     pub struct Builder {
@@ -235,17 +302,7 @@ pub(crate) mod build {
                 return *position;
             }
             let position = self.bytes.len() as u32;
-            for (index, (label, target)) in node.iter().enumerate() {
-                self.bytes.push(*label);
-                let distance = if *target == END { 0 } else { position - target };
-                assert!(distance < 1 << 31);
-                let mut value = distance << 1 | (index + 1 == node.len()) as u32;
-                while value >= 0x80 {
-                    self.bytes.push(value as u8 | 0x80);
-                    value >>= 7;
-                }
-                self.bytes.push(value as u8);
-            }
+            write_node(&mut self.bytes, node);
             self.finished.insert(node.to_vec(), position);
             position
         }
@@ -292,7 +349,26 @@ mod tests {
     }
 
     #[test]
+    fn packed() {
+        // long enough for each case, e.g. targets which are far away
+        let mut entries: Vec<String> =
+            (0u32..5000).map(|i| format!("{:x}{}\0{}", i.wrapping_mul(0x9E37_79B1), i % 7, i % 300)).collect();
+        entries.extend(vec!["ä\0".to_string(), "über\0x".to_string()]);
+        entries.sort();
+        let mut builder = Builder::default();
+        for entry in &entries {
+            builder.insert(entry.as_bytes());
+        }
+        let automaton = builder.finish();
+        let packed = PackedAutomaton::from(automaton.clone());
+        assert!(packed.bytes.len() < automaton.bytes.len());
+        let unpacked = Automaton::from(packed);
+        assert!(unpacked.bytes == automaton.bytes && unpacked.root == automaton.root);
+    }
+
+    #[test]
     fn empty() {
         assert!(Builder::default().finish().root().is_none());
+        assert!(Automaton::from(PackedAutomaton::from(Automaton::default())).is_empty());
     }
 }
