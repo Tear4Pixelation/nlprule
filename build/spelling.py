@@ -150,11 +150,12 @@ def morfologik_words(lt_dir, resources, name, work_dir):
 def hunspell_words(resources, name, readings):
     """The words of a Hunspell dictionary with all affixes (only numeric flags), and the options for similar words.
 
-    There are too many verbs with pronouns, so these are the ones in the dictionary of the tagger."""
+    There are too many verbs with several pronouns, so these are only the ones in the dictionary of the tagger."""
     affixes = defaultdict(list)
     crossed = set()
     options = defaultdict(list)
     needs_affix = None
+    hunspell = {"try_chars": [], "keyboard": [], "related": [], "replacements": []}
     for line in resources.read(name + ".aff").decode("utf-8").splitlines():
         parts = line.split()
         if len(parts) >= 5 and parts[0] in ("SFX", "PFX"):
@@ -162,22 +163,26 @@ def hunspell_words(resources, name, readings):
             added, _, flags = added.partition("/")
             strip, added = ("" if text == "0" else text for text in (strip, added))
             pattern = f"(?:{condition})$" if kind == "SFX" else f"^(?:{condition})"
-            is_pronoun = "pronome persoal enclítico" in line
-            affixes[flag].append((kind, strip, added, re.compile(pattern), flags.split(",") if flags else [], is_pronoun))
+            is_skipped = "pronome persoal enclítico polisílabo" in line
+            affixes[flag].append((kind, strip, added, re.compile(pattern), flags.split(",") if flags else [], is_skipped))
         elif len(parts) == 4 and parts[0] in ("SFX", "PFX"):
             if parts[2] == "Y":
                 crossed.add(parts[1])
         elif parts and parts[0] == "NEEDAFFIX":
             needs_affix = parts[1]
-        elif len(parts) == 3 and parts[0] == "REP":
+        elif len(parts) == 2 and parts[0] in ("TRY", "KEY"):
+            hunspell["try_chars" if parts[0] == "TRY" else "keyboard"] = list(parts[1])
+        elif len(parts) >= 3 and parts[0] == "REP" and not parts[1].isdigit():
+            hunspell["replacements"].append((parts[1], parts[2].replace("_", " ")))
             options["replacement-pairs"].append(f"{parts[1]} {parts[2]}")
         elif len(parts) == 2 and parts[0] == "MAP" and not parts[1].isdigit():
+            hunspell["related"].append(list(parts[1]))
             options["equivalent-chars"] += [f"{one} {other}" for one in parts[1] for other in parts[1] if one != other]
 
     def expand(word, flags, kinds):
         for flag in flags:
-            for kind, strip, added, condition, more_flags, is_pronoun in affixes.get(flag, []):
-                if is_pronoun or kind not in kinds or not condition.search(word):
+            for kind, strip, added, condition, more_flags, is_skipped in affixes.get(flag, []):
+                if is_skipped or kind not in kinds or not condition.search(word):
                     continue
                 if kind == "SFX" and word.endswith(strip):
                     form = word[: len(word) - len(strip)] + added
@@ -206,7 +211,7 @@ def hunspell_words(resources, name, readings):
             words.add(word)
         words.update(expand(word, flags, ["SFX", "PFX"]))
     options = {key: ",".join(pairs) for key, pairs in options.items()}
-    return ((word.encode("utf-8"), 1) for word in sorted(words)), make_options({**HUNSPELL_OPTIONS, **options})
+    return ((word.encode("utf-8"), 1) for word in sorted(words)), make_options({**HUNSPELL_OPTIONS, **options}), hunspell
 
 
 def make_spelling(lt_dir, resources, build_dir, code):
@@ -237,11 +242,12 @@ def make_spelling(lt_dir, resources, build_dir, code):
         streams = [((word, None, flag) for word, flag in sorted(flags.items()))]
         for variant, (rule_id, name) in enumerate(settings["dictionaries"]):
             if resources.read(name + ".dict"):
+                hunspell = None
                 options = read_info(resources.read(name + ".info"))
                 words = morfologik_words(lt_dir, resources, name, Path(work_dir))
             else:
-                words, options = hunspell_words(resources, name, build_dir / "tags" / "output.dump")
-            variants.append({"id": rule_id, "options": options})
+                words, options, hunspell = hunspell_words(resources, name, build_dir / "tags" / "output.dump")
+            variants.append({"id": rule_id, "options": options, "hunspell": hunspell})
             streams.append(with_variant(words, variant))
 
         previous, values = None, None
