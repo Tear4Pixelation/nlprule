@@ -29,7 +29,7 @@ mod impls;
 /// Debug helper exposing failing rule XML.
 mod parse_structure;
 mod structure;
-mod utils;
+pub(crate) mod utils;
 
 struct BuildFilePaths {
     lang_code_path: PathBuf,
