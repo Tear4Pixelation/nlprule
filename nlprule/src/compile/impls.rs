@@ -294,6 +294,7 @@ impl PosMatcher {
         });
 
         PosMatcher {
+            is_not_sentence_end: matcher.negate && !matcher.is_match("SENT_END", None, None),
             mask: Shared::new(BitMask::new(mask)),
         }
     }

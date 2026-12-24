@@ -643,8 +643,7 @@ fn get_last_id(parts: &[Part]) -> isize {
 /// applies that skip after the group matched, so the gaps are hoisted out
 /// of the group and merged (or-combined exception atoms, maximum skip
 /// distance) into a single gap part appended after the group.
-/// A member with `min="0"` makes the whole group optional (LT treats the
-/// or-group as one element whose alternatives include the zero-width case).
+/// The group is optional if its first member has `min="0"`, LT ignores that of the others.
 /// Returns the member atoms, the group quantifier and the merged gap part.
 fn parse_group_tokens(
     tokens: &[structure::Token],
@@ -676,7 +675,7 @@ fn parse_group_tokens(
         if part.quantifier.max > 1 {
             hoisted.push(part);
         } else {
-            if part.quantifier.min == 0 {
+            if part.quantifier.min == 0 && atoms.is_empty() {
                 group_min = 0;
             }
             atoms.push(part.atom);

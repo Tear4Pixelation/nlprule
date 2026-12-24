@@ -172,6 +172,8 @@ impl TextMatcher {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct PosMatcher {
+    /// Whether it is negated and excludes the end of a sentence
+    pub is_not_sentence_end: bool,
     pub mask: Shared<BitMask>,
 }
 
@@ -202,6 +204,14 @@ impl WordDataMatcher {
 
             // matching part-of-speech tag is faster than inflection, so check POS first and early exit if it doesn't match
             if !pos_matches {
+                return false;
+            }
+            // the end of the sentence replaces the reading of an unknown word
+            let is_not_sentence_end = self.pos_matcher.as_ref().map_or(false, |matcher| matcher.is_not_sentence_end);
+            if is_not_sentence_end
+                && x.pos().as_str() == "UNKNOWN"
+                && input.iter().any(|reading| reading.pos().as_str() == "SENT_END")
+            {
                 return false;
             }
 
