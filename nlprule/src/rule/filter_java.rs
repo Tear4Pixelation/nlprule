@@ -1617,6 +1617,11 @@ mod date {
                 let real_date = format!("{}-{}-{}", year + 1, month_str, day_str);
                 message = message.replace("{realDate}", &real_date);
             }
+            // the suggestions are a part of the message in LT
+            let replacements = replacements
+                .into_iter()
+                .map(|replacement| replacement.replace("{realYear}", &cur_year.to_string()))
+                .collect();
             Some(JavaOutcome {
                 span: ctx.span.clone(),
                 replacements,

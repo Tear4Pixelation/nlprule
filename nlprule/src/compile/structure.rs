@@ -1340,7 +1340,8 @@ fn expand_phrases(raw_xml: &str) -> String {
                 }
                 out.push_str(&format!("</{}>", local));
             }
-            Ok(xml::reader::XmlEvent::Characters(c)) => {
+            // spaces between the matches of a suggestion are whitespace events
+            Ok(xml::reader::XmlEvent::Characters(c)) | Ok(xml::reader::XmlEvent::Whitespace(c)) => {
                 if skip_depth > 0 {
                     continue;
                 }
@@ -1838,4 +1839,21 @@ pub fn extract_regex_rule_defs(raw_xml: &str) -> Vec<crate::rule::regex_rule::Re
     }
 
     defs
+}
+
+#[cfg(test)]
+mod whitespace_tests {
+    use super::*;
+
+    #[test]
+    fn keeps_the_space_between_matches() {
+        let xml = r#"<rules><phrases><phrase id="P"><token>x</token></phrase></phrases><category id="A" name="a">
+            <rule id="B" name="b"><pattern><phraseref idref="P"/></pattern><message>m</message>
+            <suggestion><match no="1"></match> <match no="2"></match></suggestion></rule></category></rules>"#;
+        let sanitized = preprocess::sanitize(expand_phrases(xml).as_bytes(), &["suggestion"]);
+        let (rule, _) = preprocess::extract_rules(sanitized.as_bytes()).remove(0);
+        let rule = Rule::deserialize(&mut serde_xml_rs::Deserializer::new(EventReader::new(rule.as_bytes()))).unwrap();
+        let suggestions = rule.suggestions.unwrap();
+        assert!(matches!(&suggestions[0].parts[1], SuggestionPart::Text(text) if text.as_str() == " "));
+    }
 }
