@@ -188,7 +188,8 @@ pub enum IncludeSkipped {
 
 /// POS tags marking special pseudo-readings. Synthesis is skipped for these
 /// (mirroring `toFinalString`'s `oneForm` handling).
-const SPECIAL_TAGS: [&str; 3] = ["SENT_START", "SENT_END", "PARAGRAPH_END"];
+/// Tags which are no tags of the word in LanguageTool. The last two mark words without a tag.
+const SPECIAL_TAGS: [&str; 5] = ["SENT_START", "SENT_END", "PARAGRAPH_END", "", "UNKNOWN"];
 
 
 // ---------------------------------------------------------------------------

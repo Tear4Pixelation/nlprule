@@ -73,6 +73,14 @@ impl Synthesizer {
         self.forms.contains(lemma)
     }
 
+    /// Mirrors `EnglishSynthesizer.isException`.
+    fn remove_exceptions(&self, forms: &mut Vec<String>) {
+        if self.kind == SynthesizerKind::English {
+            const EXCEPTIONS: [&str; 7] = ["ne'er", "e'er", "o'er", "ol'", "ma'am", "n't", "informations"];
+            forms.retain(|form| !form.starts_with('\'') && !EXCEPTIONS.contains(&form.as_str()));
+        }
+    }
+
     /// Lookup all inflected forms of `lemma` with POS tag `pos`.
     /// Mirrors `BaseSynthesizer.lookup`.
     pub fn lookup(&self, lemma: &str, pos: &str) -> Vec<String> {
@@ -95,11 +103,7 @@ impl Synthesizer {
             results.retain(|x| !remove_forms.contains(x));
         }
 
-        if self.kind == SynthesizerKind::English {
-            const EXCEPTIONS: [&str; 7] = ["ne'er", "e'er", "o'er", "ol'", "ma'am", "n't", "informations"];
-            results.retain(|form| !form.starts_with('\'') && !EXCEPTIONS.contains(&form.as_str()));
-        }
-
+        self.remove_exceptions(&mut results);
         results
     }
 
@@ -189,6 +193,7 @@ impl Synthesizer {
             }
         }
 
+        self.remove_exceptions(&mut results);
         results.sort();
         results.dedup();
         results
