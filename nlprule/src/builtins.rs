@@ -419,6 +419,7 @@ pub(crate) fn builtin_ids(
     {
         out.push(spelling_config(lang.unwrap()).unwrap().id.to_string());
     }
+    out.extend(filter_data.spelling.as_ref().map(|spelling| spelling.id().to_string()));
     out.push("UPPERCASE_SENTENCE_START".to_string());
     if lang == Some("km") {
         out.push("KM_SPACE_BEFORE_CONJUNCTION".to_string());
@@ -555,25 +556,9 @@ fn spelling_config(lang: &str) -> Option<SpellingRuleConfig> {
             id: "MORFOLOGIK_RULE_TL",
             latin_script: true,
         },
-        "el" => SpellingRuleConfig {
-            id: "MORFOLOGIK_RULE_EL_GR",
-            latin_script: false,
-        },
-        "sk" => SpellingRuleConfig {
-            id: "MORFOLOGIK_RULE_SK_SK",
-            latin_script: true,
-        },
-        "sl" => SpellingRuleConfig {
-            id: "MORFOLOGIK_RULE_SL_SI",
-            latin_script: true,
-        },
         "ast" => SpellingRuleConfig {
             id: "MORFOLOGIK_RULE_AST",
             latin_script: true,
-        },
-        "be" => SpellingRuleConfig {
-            id: "MORFOLOGIK_RULE_BE_BY",
-            latin_script: false,
         },
         "ar" => SpellingRuleConfig {
             id: "HUNSPELL_RULE_AR",
@@ -586,14 +571,6 @@ fn spelling_config(lang: &str) -> Option<SpellingRuleConfig> {
         "pt" => SpellingRuleConfig {
             id: "MORFOLOGIK_RULE_PT",
             latin_script: true,
-        },
-        "ru" => SpellingRuleConfig {
-            id: "MORFOLOGIK_RULE_RU_RU",
-            latin_script: false,
-        },
-        "uk" => SpellingRuleConfig {
-            id: "MORFOLOGIK_RULE_UK_UA",
-            latin_script: false,
         },
         // MorfologikPolishSpellerRule: pl/hunspell/pl_PL.dict + ignore/
         // spelling/prohibit lists; compound-adjective suppression
@@ -642,35 +619,6 @@ fn is_camel_case(word: &str) -> bool {
     word.chars().zip(word.chars().skip(1)).any(|(first, second)| first.is_lowercase() && second.is_uppercase())
 }
 
-
-/// `isCamelCase` of Morfologik: also "Нью-Йорк"
-fn is_morfologik_camel_case(word: &str) -> bool {
-    let mut chars = word.chars();
-    let starts_uppercase = chars.next().map_or(false, char::is_uppercase);
-    let has_lowercase_second = chars.next().map_or(true, char::is_lowercase);
-    starts_uppercase && has_lowercase_second && word.chars().skip(1).any(char::is_uppercase)
-}
-
-/// What the spellers of Russian and Ukrainian ignore, `ignoreToken` of their classes
-fn spelling_ignored_slavic(sentence: &Sentence, index: usize, lang: &str) -> bool {
-    let tokens = sentence.tokens();
-    let word = tokens[index].word().as_str();
-    match lang {
-        "ru" => !word
-            .chars()
-            .all(|char| matches!(char, 'а'..='я' | 'А'..='Я' | 'ё' | 'Ё' | 'ѐ' | 'ѝ' | 'ʼ' | '-' | '\u{300}' | '\u{301}')),
-        "uk" => {
-            let is_letter = |char: char| {
-                matches!(char, 'а'..='я' | 'А'..='Я' | 'і' | 'ї' | 'є' | 'ґ' | 'І' | 'Ї' | 'Є' | 'Ґ')
-            };
-            let is_initial = word.chars().count() == 1
-                && word.chars().all(char::is_uppercase)
-                && tokens.get(index + 1).map_or(false, |next| next.word().as_str() == ".");
-            !word.chars().any(is_letter) || is_initial
-        }
-        _ => false,
-    }
-}
 
 fn is_latin(c: char) -> bool {
     // approximate Java's \p{script=latin}
@@ -723,9 +671,7 @@ pub(crate) fn morfologik_spelling(
 
     // es/ca/fr/pt call setIgnoreTaggedWords(): words the tagger knows are
     // never spelling errors
-    let ignore_tagged = matches!(lang, "es" | "ca" | "fr" | "pt" | "uk");
-    // the words of these languages are split exactly like in LanguageTool
-    let is_slavic = matches!(lang, "be" | "el" | "lt" | "ru" | "sk" | "sl" | "sr" | "uk");
+    let ignore_tagged = matches!(lang, "es" | "ca" | "fr" | "pt");
 
     for (idx, token) in tokens.iter().enumerate() {
         let word = token.word().as_str();
@@ -773,14 +719,12 @@ pub(crate) fn morfologik_spelling(
             }
             continue;
         }
-        if is_slavic && spelling_ignored_slavic(sentence, idx, lang) {
-            continue;
-        }
         if spelling_ignored(word, &config)
             // fragments of hyphenated splits and single characters (our
             // tokenizer splits where LT's does not)
-            || !is_slavic
-                && (word.chars().count() < 2 || word.starts_with('-') || word.ends_with('-'))
+            || word.chars().count() < 2
+            || word.starts_with('-')
+            || word.ends_with('-')
         {
             continue;
         }
@@ -819,14 +763,12 @@ pub(crate) fn morfologik_spelling(
         };
         let word = word.as_str();
         let prohibited = speller.is_prohibited(word);
-        // Ukrainian words without a tag are wrong
-        if speller.is_known(word) && !prohibited && lang != "uk" {
+        if speller.is_known(word) && !prohibited {
             continue;
         }
         // default options of Morfologik's `Speller`, which the dictionaries for nl and pt disable
         let is_ignored_case = match lang {
-            "nl" | "pt" | "uk" => false,
-            _ if is_slavic => is_all_uppercase(word) || is_morfologik_camel_case(word),
+            "nl" | "pt" => false,
             _ => is_all_uppercase(word) || is_camel_case(word),
         };
         if !prohibited && is_ignored_case {
