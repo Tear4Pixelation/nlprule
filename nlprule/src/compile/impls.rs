@@ -547,7 +547,7 @@ impl Tokenizer {
         lang_options: TokenizerLangOptions,
     ) -> Result<Self, Error> {
         let rules = super::parse_structure::read_disambiguation_rules(path);
-        let mut error = None;
+        let mut errors: Vec<String> = Vec::new();
 
         let rules: Vec<_> = rules
             .into_iter()
@@ -569,8 +569,7 @@ impl Tokenizer {
 
                     match DisambiguationRule::from_rule_structure(rule_structure, build_info) {
                         Ok(mut rule) => {
-                            if error.is_none()
-                                && (lang_options.ids.is_empty()
+                            if (lang_options.ids.is_empty()
                                     || lang_options.ids.iter().any(|x| x.is_match(&id)))
                                 && !lang_options.ignore_ids.iter().any(|x| x.is_match(&id))
                             {
@@ -582,30 +581,23 @@ impl Tokenizer {
                             }
                         }
                         Err(x) => {
-                            if error.is_none() {
-                                error = Some(format!("[Rule] {}", x));
-                            }
+                            errors.push(format!("[Rule:{}] {}", id, x));
                             None
                         }
                     }
                 }
                 Err(x) => {
-                    if error.is_none() {
-                        error = Some(format!("[Structure] {}", x));
-                    }
+                    errors.push(format!("[Structure] {}", x));
                     None
                 }
             })
             .collect();
 
-        if let Some(x) = error {
+        if !errors.is_empty() {
             if lang_options.allow_errors {
-                warn!("Error constructing Disambiguator: {}", x)
+                warn!("Errors constructing Disambiguator: {:#?}", errors)
             } else {
-                return Err(Error::Unexpected(format!(
-                    "Error constructing Disambiguator: {}",
-                    x
-                )));
+                return Err(Error::Unexpected(format!("Errors constructing Disambiguator: {:?}", errors)));
             }
         }
 
