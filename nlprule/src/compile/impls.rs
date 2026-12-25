@@ -194,6 +194,7 @@ impl Tagger {
             lang_options,
             ukrainian: None,
             esperanto: None,
+            is_swiss: false,
         };
         Ok((tagger, words))
     }
@@ -317,7 +318,13 @@ fn variants(grammar_path: &Path) -> Vec<String> {
     let entries = std::fs::read_dir(grammar_path.with_file_name("variants")).into_iter().flatten().flatten();
     let mut variants: Vec<_> = entries.filter_map(|entry| entry.file_name().into_string().ok()).collect();
     // like `getDefaultLanguageVariant` of LanguageTool
-    variants.sort_by_key(|variant| (variant != "pt-PT", variant.clone()));
+    const DEFAULTS: &[&str] = &["de-DE", "en-US", "nl-NL", "pt-PT"];
+    // the order of the dictionaries in `build/spelling.py`
+    const OTHERS: &[&str] = &["en-GB", "en-CA", "en-AU"];
+    variants.sort_by_key(|variant| {
+        let index = OTHERS.iter().position(|other| other == variant);
+        (!DEFAULTS.contains(&variant.as_str()), index, variant.clone())
+    });
     variants
 }
 

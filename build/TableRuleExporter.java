@@ -6,6 +6,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -23,12 +24,15 @@ import org.languagetool.rules.AbstractWordCoherencyRule;
 import org.languagetool.rules.CompoundRuleData;
 import org.languagetool.rules.Rule;
 import org.languagetool.rules.WrongWordInContextRule;
+import org.languagetool.rules.patterns.AbstractPatternRule;
 
 /**
  * Exports the rules of LanguageTool which only consist of a word list and one of its general classes, for
  * `nlprule/src/rule/tables.rs`. Rules which are off by default or only for the picky mode are left out.
  *
  * Usage: java -cp (classpath of LanguageTool) TableRuleExporter.java (output directory) (language code)...
+ * For a language with variants, their codes are one argument, separated by commas, with the default one first. Rules
+ * which only some of them have get an option "variant=(code)" for each of these.
  *
  * Writes (language)/java_tables.txt. Each rule starts with a line "#rule", kind, ID and its options, and is followed by
  * "#message" lines and its entries, all separated by tabs. Prints methods which a rule overrides, since this logic is
@@ -41,23 +45,33 @@ public class TableRuleExporter {
 
     public static void main(String[] args) throws Exception {
         for (int i = 1; i < args.length; i++) {
-            Language language = Languages.getLanguageForShortCode(args[i]);
-            Path directory = Paths.get(args[0], language.getShortCode());
+            String[] codes = args[i].split(",");
+            Path directory = Paths.get(args[0], Languages.getLanguageForShortCode(codes[0]).getShortCode());
             Files.createDirectories(directory);
-            List<String> lines = new ArrayList<>();
-            for (Rule rule : new JLanguageTool(language).getAllRules()) {
-                if (!rule.isDefaultOff() && !rule.getTags().contains(Tag.picky)) {
-                    export(rule, lines);
+            Map<String, Rule> rules = new LinkedHashMap<>();
+            Map<String, List<String>> rulesOfVariants = new LinkedHashMap<>();
+            for (String code : codes) {
+                for (Rule rule : new JLanguageTool(Languages.getLanguageForShortCode(code)).getAllRules()) {
+                    if (!rule.isDefaultOff() && !rule.getTags().contains(Tag.picky)
+                            && !(rule instanceof AbstractPatternRule)) {
+                        rules.putIfAbsent(rule.getId(), rule);
+                        rulesOfVariants.computeIfAbsent(rule.getId(), id -> new ArrayList<>()).add("variant=" + code);
+                    }
                 }
+            }
+            List<String> lines = new ArrayList<>();
+            for (Rule rule : rules.values()) {
+                List<String> variants = rulesOfVariants.get(rule.getId());
+                export(rule, variants.size() == codes.length ? List.of() : variants, lines);
             }
             Files.write(directory.resolve("java_tables.txt"), lines, StandardCharsets.UTF_8);
         }
     }
 
-    private static void export(Rule rule, List<String> lines) throws Exception {
+    private static void export(Rule rule, List<String> variants, List<String> lines) throws Exception {
         List<String> entries = new ArrayList<>();
         List<String> messages = new ArrayList<>();
-        List<String> options = new ArrayList<>();
+        List<String> options = new ArrayList<>(variants);
         String kind;
         if (rule instanceof AbstractSimpleReplaceRule2) {
             kind = "phrases";

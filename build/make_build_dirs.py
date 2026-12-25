@@ -807,7 +807,10 @@ def add_general_data(langs, lt_dir, out_root, java):
         exporters = ["JavaRuleExporter"] * (lang not in GITHUB_ONLY) + ["TableRuleExporter"] * (lang in TABLE_LANGUAGES)
         for exporter in exporters:
             program = str(scripts / f"{exporter}.java")
-            sh([java, "-cp", classpath, program, str(out_root), DEFAULT_VARIANTS.get(lang, lang)])
+            code = DEFAULT_VARIANTS.get(lang, lang)
+            if exporter == "TableRuleExporter":
+                code = ",".join(variant_rules.VARIANTS.get(lang, [code]))
+            sh([java, "-cp", classpath, program, str(out_root), code])
 
 
 def train_chunker(sentences, build_dir):

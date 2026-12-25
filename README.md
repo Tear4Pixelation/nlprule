@@ -69,6 +69,7 @@ letters, joined words), the first correction is right in 298 and 315 of two sets
 them with LanguageTool.
 
 Portuguese is European Portuguese here; Brazilian Portuguese and other variants of languages are in the same files.
+These are `pt-PT` and `pt-BR`, `en-US`, `en-GB`, `en-CA` and `en-AU`, and `de-DE`, `de-AT` and `de-CH`; the first is the default.
 
 Limits:
 

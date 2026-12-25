@@ -19,7 +19,10 @@ fn main() {
         println!();
         return;
     }
-    let tokenizer = Tokenizer::new(&args[1]).unwrap();
+    let mut tokenizer = Tokenizer::new(&args[1]).unwrap();
+    if let Some(code) = args.get(3) {
+        tokenizer.set_language(code);
+    }
     // optional third argument: the language code, enables the language
     // specific behavior of the built-in Java-only rules
     let mut rules = match args.get(3) {

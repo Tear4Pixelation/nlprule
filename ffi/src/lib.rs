@@ -18,8 +18,10 @@ pub struct Checker {
 }
 
 impl Checker {
-    fn new(tokenizer: Tokenizer, mut rules: Rules, language: &[u8]) -> Option<Checker> {
-        rules.set_language(std::str::from_utf8(language).ok()?);
+    fn new(mut tokenizer: Tokenizer, mut rules: Rules, language: &[u8]) -> Option<Checker> {
+        let language = std::str::from_utf8(language).ok()?;
+        tokenizer.set_language(language);
+        rules.set_language(language);
         Some(Checker { tokenizer, rules })
     }
 
@@ -200,8 +202,8 @@ pub unsafe extern "C" fn nlprule_detect(
 }
 
 /// The content of the file of the tokenizer (0) or the rules (1) in a form which loads many times faster, but is larger.
-/// It is meant to be stored on the device after the first start. Null if it can not be created. The rules only contain the
-/// variant the checker was loaded with, see [nlprule_unpack] for all of them.
+/// It is meant to be stored on the device after the first start. Null if it can not be created. Only for
+/// languages without variants, or their default one: the others can not be loaded from it, see [nlprule_unpack].
 ///
 /// # Safety
 /// The checker must be from [nlprule_load].

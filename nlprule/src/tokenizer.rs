@@ -185,6 +185,13 @@ impl Tokenizer {
         codec::read(reader)
     }
 
+    /// Sets the code of the language, which can contain a variant (e.g. `de-CH`). Only needed for languages with variants.
+    pub fn set_language(&mut self, code: &str) {
+        if code == crate::utils::swiss::CODE {
+            Arc::make_mut(&mut self.tagger).is_swiss = true;
+        }
+    }
+
     /// Creates a new tokenizer from a reader.
     pub fn from_reader<R: Read>(reader: R) -> Result<Self, Error> {
         codec::read(reader)

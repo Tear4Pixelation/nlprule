@@ -76,7 +76,14 @@ LANGUAGES = {
         "tags": ("N", "_Latin_"),
     },
     "en": {
-        "dictionaries": [("MORFOLOGIK_RULE_EN_US", "en/hunspell/en_US")],
+        "dictionaries": [
+            ("MORFOLOGIK_RULE_EN_US", "en/hunspell/en_US"),
+            ("MORFOLOGIK_RULE_EN_GB", "en/hunspell/en_GB"),
+            ("MORFOLOGIK_RULE_EN_CA", "en/hunspell/en_CA"),
+            ("MORFOLOGIK_RULE_EN_AU", "en/hunspell/en_AU"),
+        ],
+        # for each dictionary, more words of this variant
+        "variant_words": [f"en/hunspell/spelling_en-{country}.txt" for country in ("US", "GB", "CA", "AU")],
         **default_files("en"),
         "tags": ("NN", "JJ"),
         "has_phrases": False,
@@ -121,7 +128,7 @@ LANGUAGES["sr"].update(
 # words with the flag NOSUGGEST in `MorfologikRussianSpellerRule`
 LANGUAGES["ru"]["not_suggested"] = ["блоггер", "дрочим", "анальный", "орочем"]
 LANGUAGES["es"]["words"].append("es/multiwords.txt")
-LANGUAGES["en"]["words"] += ["en/multiwords.txt", "en/hunspell/spelling_en-US.txt"]
+LANGUAGES["en"]["words"].append("en/multiwords.txt")
 
 # lists of LanguageTool's `CompoundAcceptor`, and their names in `Spelling`
 DUTCH_COMPOUND_LISTS = {
@@ -346,6 +353,9 @@ def make_spelling(lt_dir, resources, build_dir, code):
                 words, options, hunspell = hunspell_words(resources, name, build_dir / "tags" / "output.dump")
             variants.append({"id": rule_id, "options": options, "hunspell": hunspell})
             streams.append(with_variant(words, variant))
+            if "variant_words" in settings:
+                words = {line.encode("utf-8"): PLAIN for line in resources.lines(settings["variant_words"][variant])}
+                streams.append(with_variant(sorted(words.items()), variant))
 
         previous, values = None, None
         merged = heapq.merge(*streams, key=lambda entry: entry[0])
@@ -386,7 +396,10 @@ def make_spelling(lt_dir, resources, build_dir, code):
         add_dutch_compounds(resources, build_dir, data)
     if code == "en":
         pairs = [line.split(";") for line in resources.lines("en/en-US-GB.txt")]
-        data["dialects"] = [sorted({british.lower(): american for american, british in pairs}.items())]
+        # the other variants are all compared with American English
+        american = sorted({british.lower(): american for american, british in pairs}.items())
+        british = sorted({american.lower(): british for american, british in pairs}.items())
+        data["dialects"] = [american, british, british, british]
         corrections = english_corrections(lt_dir, build_dir)
         data["not_suggested"] = [word[1:] for word, _ in corrections if word.startswith("-")]
         data["corrections"] = [entry for entry in corrections if not entry[0].startswith("-")]

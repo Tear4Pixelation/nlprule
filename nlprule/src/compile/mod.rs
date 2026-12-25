@@ -392,7 +392,7 @@ fn build_filter_data(
             fs::read_to_string(paths.speller_wordlist_path.with_file_name(name)).unwrap_or_default()
         };
         // word, frequency (0..=25 like in Morfologik), flags for compounds
-        let words = text.lines().filter_map(|line| {
+        fn read_word(line: &str) -> Option<(&str, u8, u8)> {
             let mut fields = line.split('\t');
             let (word, frequency) = (fields.next()?, fields.next()?.parse().ok()?);
             let flags = fields.next().unwrap_or_default().chars().map(|flag| match flag {
@@ -402,19 +402,39 @@ fn build_filter_data(
                 _ => panic!("unknown flag of {}", word),
             });
             Some((word, frequency, flags.fold(0, |all, flag| all | flag)))
-        });
-        let mut compound_parts: HashMap<String, u8> = HashMap::new();
-        for (list, part) in read("compounds.txt").lines().filter_map(|line| line.split_once('\t')) {
-            match list {
-                "starts" => *compound_parts.entry(part.to_lowercase()).or_default() |= START,
-                "middles" => *compound_parts.entry(part.to_lowercase()).or_default() |= MIDDLE,
-                _ => {}
-            }
         }
-        let mut speller = SpellerDict::new(words, &compound_parts);
+        let read_parts = |text: &str| {
+            let mut compound_parts: HashMap<String, u8> = HashMap::new();
+            for (list, part) in text.lines().filter_map(|line| line.split_once('\t')) {
+                match list {
+                    "starts" => *compound_parts.entry(part.to_lowercase()).or_default() |= START,
+                    "middles" => *compound_parts.entry(part.to_lowercase()).or_default() |= MIDDLE,
+                    _ => {}
+                }
+            }
+            compound_parts
+        };
+        let mut speller = SpellerDict::new(text.lines().filter_map(read_word), &read_parts(&read("compounds.txt")));
         speller.set_replacement_pairs(&read("replacement_pairs.txt"));
         speller.set_corrections(&read("corrections.txt"));
         speller.prohibit(read("prohibit.txt").lines());
+        // code of the variant, kind and the same fields as in the file for this kind
+        let variants = read("speller_variants.txt");
+        let mut codes: Vec<&str> = variants.lines().filter_map(|line| line.split('\t').next()).collect();
+        codes.dedup();
+        for code in codes {
+            let of_kind = |kind: &str| {
+                let start = format!("{}\t{}\t", code, kind);
+                variants.lines().filter_map(|line| line.strip_prefix(start.as_str())).collect::<Vec<_>>()
+            };
+            let words = of_kind("word");
+            let parts = read_parts(&of_kind("part").join("\n"));
+            // the words may consist of parts, but they are few
+            let mut variant = SpellerDict::new(words.iter().filter_map(|line| read_word(line)), &HashMap::new());
+            variant.set_compound_parts(&parts);
+            variant.set_corrections(&of_kind("correction").join("\n"));
+            speller.add_variant(code, variant);
+        }
         data.speller = Some(speller);
     }
 

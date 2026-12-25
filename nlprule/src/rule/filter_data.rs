@@ -7,7 +7,7 @@
 //! keeps these as static instances in the filter classes.
 
 use super::compound;
-use crate::utils::{automaton::Node, dictionary::Dictionary, regex::Regex};
+use crate::utils::{automaton::Node, dictionary::Dictionary, regex::Regex, swiss};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -45,6 +45,20 @@ pub struct SpellerDict {
     corrections: Dictionary,
     /// Regexes of words, with the regex of the part to replace, and its replacement.
     correction_patterns: Vec<[String; 3]>,
+    /// The variants of the language which have more words, only the used one after [SpellerDict::set_variant].
+    variants: Vec<SpellerVariant>,
+    /// Code of the variant which is used.
+    #[serde(skip)]
+    variant: Option<String>,
+}
+
+/// What a variant of the language has in addition to the vocabulary, in the same form.
+#[derive(Serialize, Deserialize, Default, Clone, Debug)]
+struct SpellerVariant {
+    code: String,
+    words: Dictionary,
+    compound_parts: Dictionary,
+    corrections: Dictionary,
 }
 
 /// A word of the vocabulary which is similar to a wrong word.
@@ -153,6 +167,60 @@ impl SpellerDict {
         }
     }
 
+    /// Sets the parts of compounds without leaving out words.
+    #[cfg(feature = "compile")]
+    pub(crate) fn set_compound_parts(&mut self, parts: &HashMap<String, u8>) {
+        self.compound_parts = Dictionary::new(parts.iter().map(|(part, flags)| (part.clone(), vec![*flags])));
+    }
+
+    /// Adds a variant of the language with its words and corrections.
+    #[cfg(any(feature = "compile", test))]
+    pub(crate) fn add_variant(&mut self, code: &str, words: SpellerDict) {
+        self.variants.push(SpellerVariant {
+            code: code.to_string(),
+            words: words.words,
+            compound_parts: words.compound_parts,
+            corrections: words.corrections,
+        });
+    }
+
+    /// Chooses the variant of the language, and removes what only the others have.
+    pub(crate) fn set_variant(&mut self, code: &str) {
+        self.variants.retain(|variant| variant.code == code);
+        self.variant = Some(code.to_string());
+    }
+
+    /// The code of the variant which is used.
+    pub(crate) fn variant(&self) -> Option<&str> {
+        self.variant.as_deref()
+    }
+
+    /// Whether "ss" is written instead of "ß". Then the vocabulary has words in both spellings.
+    pub(crate) fn is_swiss(&self) -> bool {
+        self.variant() == Some(swiss::CODE)
+    }
+
+    /// The word as the variant spells it.
+    pub(crate) fn written(&self, word: String) -> String {
+        if self.is_swiss() { swiss::without_eszett(&word) } else { word }
+    }
+
+    /// The words of the variant if it has more.
+    fn variant_data(&self) -> Option<&SpellerVariant> {
+        self.variants.first().filter(|variant| Some(variant.code.as_str()) == self.variant())
+    }
+
+    /// The first result for a lowercase word in the vocabulary, for all words which the variant spells like this.
+    fn find<T>(&self, lower: &str, check: impl Fn(&str, &[u8]) -> Option<T>) -> Option<T> {
+        let find_in = |words: &Dictionary, lower: &str| check(lower, &words.get(lower)?);
+        find_in(&self.words, lower)
+            .or_else(|| find_in(&self.variant_data()?.words, lower))
+            .or_else(|| {
+                let spellings = if self.is_swiss() { swiss::with_eszett(lower) } else { Vec::new() };
+                spellings.iter().find_map(|spelling| find_in(&self.words, spelling))
+            })
+    }
+
     /// Sets the usual mistakes, one per line as wrong and right text, separated by a tab.
     #[cfg(feature = "compile")]
     pub(crate) fn set_replacement_pairs(&mut self, text: &str) {
@@ -205,14 +273,16 @@ impl SpellerDict {
     /// The flags of a word in the vocabulary if it can have this casing.
     fn flags(&self, word: &str) -> Option<u8> {
         let lower = word.to_lowercase();
-        let value = self.words.get(&lower)?;
         let is_lower = lower == word;
         let is_first_upper = !is_lower && capitalize(&lower) == word;
         let is_upper = !is_lower && word.to_uppercase() == word;
-        let has_casing = value[0] & LOWER != 0 && (is_lower || is_first_upper || is_upper)
-            || value[0] & FIRST_UPPER != 0 && (is_first_upper || is_upper)
-            || value[0] & OTHER != 0 && unpack(&lower, &value).0.iter().any(|form| form == word);
-        Some(split_value(&value).0).filter(|_| has_casing)
+        self.find(&lower, |lower, value| {
+            let has_casing = value[0] & LOWER != 0 && (is_lower || is_first_upper || is_upper)
+                || value[0] & FIRST_UPPER != 0 && (is_first_upper || is_upper)
+                || value[0] & OTHER != 0
+                    && unpack(lower, value).0.into_iter().any(|form| form == word || self.written(form) == word);
+            Some(split_value(value).0).filter(|_| has_casing)
+        })
     }
 
     /// Whether the word is spelled correctly. Lowercase words can also be written with uppercase letters.
@@ -231,16 +301,28 @@ impl SpellerDict {
 
     /// The flags of a lowercased part of compounds, see [compound].
     pub(crate) fn compound_flags(&self, part: &str) -> u8 {
-        self.compound_parts.get(part).map_or(0, |value| value[0])
+        let flags = |parts: &Dictionary, part: &str| parts.get(part).map_or(0, |value| value[0]);
+        let mut all = flags(&self.compound_parts, part);
+        if let Some(variant) = self.variant_data() {
+            all |= flags(&variant.compound_parts, part);
+        }
+        if self.is_swiss() {
+            all |= swiss::with_eszett(part).iter().fold(0, |all, part| all | flags(&self.compound_parts, part));
+        }
+        all
     }
 
     fn is_compound_end(&self, part: &str) -> bool {
-        self.words.get(part).map_or(false, |value| split_value(&value).0 & COMPOUND_END != 0)
+        self.has_flag(part, COMPOUND_END)
     }
 
     /// Whether unknown compounds can have this lowercased part.
     pub(crate) fn is_split_part(&self, part: &str) -> bool {
-        self.words.get(part).map_or(false, |value| split_value(&value).0 & SPLIT_PART != 0)
+        self.has_flag(part, SPLIT_PART)
+    }
+
+    fn has_flag(&self, lower: &str, flag: u8) -> bool {
+        self.find(lower, |_, value| Some(()).filter(|_| split_value(value).0 & flag != 0)).is_some()
     }
 
     /// The length of the longest start of the word which is in one of LanguageTool's lists.
@@ -252,12 +334,13 @@ impl SpellerDict {
 
     /// How often the word is used, from 0 to 25. Compounds which are not in the vocabulary are rare.
     pub(crate) fn frequency(&self, word: &str) -> u8 {
-        self.words.get(&word.to_lowercase()).map_or(0, |value| value[0] & FREQUENCY)
+        self.find(&word.to_lowercase(), |_, value| Some(value[0] & FREQUENCY)).unwrap_or(0)
     }
 
     /// Corrections which were made by hand for this word.
     pub(crate) fn corrections(&self, word: &str) -> Vec<String> {
-        if let Some(corrections) = self.corrections.get(word) {
+        let of_variant = self.variant_data().and_then(|variant| variant.corrections.get(word));
+        if let Some(corrections) = of_variant.or_else(|| self.corrections.get(word)) {
             let corrections = String::from_utf8(corrections).expect("words are valid UTF-8");
             return corrections.split('\t').map(|word| word.to_string()).collect();
         }
@@ -355,6 +438,9 @@ impl SpellerDict {
             }
         }
         if let Some(root) = self.words.root() {
+            search.visit(root);
+        }
+        if let Some(root) = self.variant_data().and_then(|variant| variant.words.root()) {
             search.visit(root);
         }
         search.found

@@ -236,7 +236,14 @@ impl Rules {
             spelling.set_variant(variant);
         }
         let variant_code = self.variants.get(variant);
+        if let (Some(speller), Some(code)) = (&mut self.filter_data.speller, variant_code) {
+            speller.set_variant(code);
+        }
         self.replace_rules.retain(|rule| rule.settings.variant.is_none() || rule.settings.variant.as_ref() == variant_code);
+        self.tables.retain(|table| table.is_used(variant_code.map(String::as_str)));
+        for (table, code) in self.tables.iter_mut().filter_map(|table| Some((table, variant_code?))) {
+            table.set_variant(code);
+        }
         self.index = Default::default();
         if !self.variants.is_empty() {
             self.variants.swap(0, variant);
@@ -577,6 +584,12 @@ impl Rules {
             output.push((i, suggestion));
         }
 
+        if self.filter_data.speller.as_ref().map_or(false, |speller| speller.is_swiss()) {
+            for (_, suggestion) in output.iter_mut() {
+                let replacements = suggestion.replacements().iter();
+                suggestion.set_replacements(replacements.map(|text| crate::utils::swiss::without_eszett(text)).collect());
+            }
+        }
 
         let n_pattern_rules = self.rules.len();
         output.sort_by(|(ia, a), (ib, b)| {

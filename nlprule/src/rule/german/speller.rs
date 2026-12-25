@@ -7,6 +7,8 @@ use crate::utils::regex::Regex;
 use lazy_static::lazy_static;
 
 const RULE: &str = "GERMAN_SPELLER_RULE";
+const AUSTRIAN_RULE: &str = "AUSTRIAN_GERMAN_SPELLER_RULE";
+const SWISS_RULE: &str = "SWISS_GERMAN_SPELLER_RULE";
 const MESSAGE: &str = "Möglicher Tippfehler gefunden.";
 const MAX_DISTANCE: usize = 2;
 const MAX_SUGGESTIONS: usize = 20;
@@ -224,10 +226,13 @@ pub(super) struct Speller<'a, 's> {
 impl<'a, 's> Speller<'a, 's> {
     fn check(&self, text: &SpellerText, index: usize, suggestions: &mut Vec<Suggestion>) -> Option<Suggestion> {
         let word = text.words[index].as_str();
-        if self.is_ignored_in_context(&text.words, index) && !self.is_prohibited(without_dot(word))
-            || !self.is_misspelled(word)
-            || super::compounds::is_probable_compound(self, word)
-        {
+        // the vocabulary also has the words with "ß"
+        let is_accepted = || {
+            self.is_ignored_in_context(&text.words, index) && !self.is_prohibited(without_dot(word))
+                || !self.is_misspelled(word)
+                || super::compounds::is_probable_compound(self, word)
+        };
+        if !self.has_wrong_eszett(word) && is_accepted() {
             return None;
         }
         let clean = without_dot(word);
@@ -257,7 +262,17 @@ impl<'a, 's> Speller<'a, 's> {
     }
 
     fn suggestion(&self, span: Span, replacements: Vec<String>) -> Suggestion {
-        Suggestion::new(RULE.to_string(), MESSAGE.to_string(), span, replacements)
+        let rule = match self.resources.speller.variant() {
+            Some("de-AT") => AUSTRIAN_RULE,
+            Some("de-CH") => SWISS_RULE,
+            _ => RULE,
+        };
+        Suggestion::new(rule.to_string(), MESSAGE.to_string(), span, replacements)
+    }
+
+    /// Whether the word has a "ß", which is not used in Switzerland.
+    fn has_wrong_eszett(&self, word: &str) -> bool {
+        self.resources.speller.is_swiss() && word.contains(|char| char == 'ß' || char == 'ẞ')
     }
 
     /// "ichh abe" -> "ich habe"
@@ -289,6 +304,9 @@ impl<'a, 's> Speller<'a, 's> {
     /// Whether hunspell knows the word. Words are split at "-" and ".".
     pub(super) fn is_known(&self, word: &str) -> bool {
         let speller = self.resources.speller;
+        if self.has_wrong_eszett(word) {
+            return false;
+        }
         if word.is_empty() || speller.is_known(word) {
             return true;
         }
@@ -520,7 +538,7 @@ impl<'a, 's> Speller<'a, 's> {
         }
 
         let mut unique: Vec<String> = Vec::new();
-        for correction in corrections {
+        for correction in corrections.into_iter().map(|correction| self.resources.speller.written(correction)) {
             let lower = correction.to_lowercase();
             if correction != word
                 && !unique.contains(&correction)
@@ -609,7 +627,14 @@ impl<'a, 's> Speller<'a, 's> {
     }
 
     fn top_corrections(&self, word: &str) -> Vec<String> {
-        let corrections = self.resources.speller.corrections(word);
+        let speller = self.resources.speller;
+        if self.has_wrong_eszett(word) {
+            let written = speller.written(word.to_string());
+            if !self.is_misspelled(&written) {
+                return vec![written];
+            }
+        }
+        let corrections = speller.corrections(word);
         if !corrections.is_empty() {
             return corrections;
         }
@@ -620,7 +645,8 @@ impl<'a, 's> Speller<'a, 's> {
             .iter()
             .filter(|(wrong, _)| word.contains(wrong))
             .map(|(wrong, right)| word.replace(wrong, right));
-        if let Some(correction) = ends.chain(parts).find(|correction| self.is_known(correction)) {
+        let mut changed = ends.chain(parts).map(|correction| speller.written(correction));
+        if let Some(correction) = changed.find(|correction| self.is_known(correction)) {
             return vec![correction];
         }
         if let Some(rest) = word.strip_prefix("Email").filter(|rest| char_count(rest) > 4) {

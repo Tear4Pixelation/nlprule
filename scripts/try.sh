@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Builds the tools, compiles languages and checks sentences with them, all in parallel.
-# Usage: [SIZES=1] [DATA=<directory of the build directories>] scripts/try.sh <lang>...
-# Results are in storage/slim: <lang>.<corpus>.jsonl for the examples of the rules (corpus), natural sentences
+# Usage: [SIZES=1] [OUT=<directory>] [DATA=<directory of the build directories>] scripts/try.sh <lang>...
+# Results are in OUT, by default storage/slim: <lang>.<corpus>.jsonl for the examples of the rules (corpus), natural sentences
 # (tatoeba).
 set -u
 # each part is checked with one thread
 PARTS=6
 export RAYON_NUM_THREADS=1
 export NLPRULE_DATE_ANCHOR=2014-01-01
-out=storage/slim
+out=${OUT:-storage/slim}
 cargo build --release -p nlprule --features compile,bin,zh,ja --bins 2>&1 | grep -E "^error" -A14 && exit 1
 mkdir -p "$out"
 cp target/release/{check_server,compile,sizes,run,tokens,readings,speed} "$out/"

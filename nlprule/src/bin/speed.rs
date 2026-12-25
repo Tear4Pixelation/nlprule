@@ -11,7 +11,8 @@ fn main() {
     rayon::ThreadPoolBuilder::new().num_threads(1).build_global().unwrap();
 
     let start = Instant::now();
-    let tokenizer = Tokenizer::new(&args[1]).unwrap();
+    let mut tokenizer = Tokenizer::new(&args[1]).unwrap();
+    tokenizer.set_language(&args[3]);
     let rules = Rules::with_lang(&args[2], &args[3]).unwrap();
     println!("load: {:?}", start.elapsed());
 

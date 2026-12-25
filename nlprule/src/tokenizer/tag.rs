@@ -3,7 +3,10 @@
 use crate::{
     tokenizer::{esperanto::EsperantoWords, ukrainian::UkrainianData},
     types::*,
-    utils::dictionary::{Dictionary, Inflections},
+    utils::{
+        dictionary::{Dictionary, Inflections},
+        swiss,
+    },
 };
 use bimap::BiMap;
 use log::error;
@@ -394,6 +397,9 @@ pub struct Tagger {
     pub(crate) ukrainian: Option<Box<UkrainianData>>,
     /// Only for Esperanto, whose words are not in the dictionary
     pub(crate) esperanto: Option<Box<EsperantoWords>>,
+    /// Whether unknown words with "ss" have the readings of the word with "ß": `SwissGermanTagger`
+    #[serde(skip)]
+    pub(crate) is_swiss: bool,
 }
 
 impl Tagger {
@@ -611,6 +617,14 @@ impl Tagger {
         if self.lang_options.ignore_emphasis && tags.tag_iter.len() == 0 {
             if let Some(plain) = super::dutch::without_emphasis(word) {
                 tags.tag_iter = self.get_strict_tags(&plain, AddLower::IfEmpty);
+            }
+        }
+
+        if self.is_swiss && tags.tag_iter.len() == 0 {
+            let spellings = swiss::with_eszett(word).into_iter();
+            let mut found = spellings.map(|spelling| self.get_strict_tags(&spelling, add_lower));
+            if let Some(tag_iter) = found.find(|tag_iter| tag_iter.len() != 0) {
+                tags.tag_iter = tag_iter;
             }
         }
 

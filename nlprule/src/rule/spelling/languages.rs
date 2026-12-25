@@ -203,7 +203,8 @@ impl Spelling {
             found.message = message;
             found.replacements.splice(0..0, forms);
         } else if let Some(alternative) = self.dialect_alternative(&word.to_lowercase()) {
-            found.message = format!("Possible spelling mistake. '{}' is British English.", word);
+            let other = if self.variant == 0 { "British" } else { "American" };
+            found.message = format!("Possible spelling mistake. '{}' is {} English.", word, other);
             let is_uppercase = word.starts_with(char::is_uppercase);
             found.replacements = vec![if is_uppercase { uppercase_first_char(&alternative) } else { alternative }];
         }

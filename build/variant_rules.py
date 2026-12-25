@@ -13,8 +13,8 @@ import lxml.etree as ET
 # language -> code of the variant -> directory of its rules
 VARIANTS = {
     "pt": {"pt-PT": "pt-PT", "pt-BR": "pt-BR"},
-    "de": {"de-DE": "de-DE-AT"},
-    "en": {"en-US": "en-US"},
+    "de": {"de-DE": "de-DE-AT", "de-AT": "de-DE-AT", "de-CH": "de-CH"},
+    "en": {"en-US": "en-US", "en-GB": "en-GB", "en-CA": "en-CA", "en-AU": "en-AU"},
     "nl": {"nl-NL": "nl-NL"},
 }
 

@@ -8,6 +8,7 @@ mod packed_automaton;
 mod paradigms;
 pub mod parallelism;
 pub mod regex;
+pub(crate) mod swiss;
 
 use regex::Regex;
 

@@ -6,6 +6,9 @@ Writes `filters/speller.txt` (word, tab, frequency from 0 to 25), `filters/repla
 
 For German, the words also have flags for compounds ("e": can be the last part, "l": from a list of LanguageTool, so other
 words can be attached, "s": known by jWordSplitter, which LanguageTool splits compounds with), and `filters/compounds.txt` has the first parts and other lists of the speller.
+`filters/speller_variants.txt` has what is only known in Austria or Switzerland: code of the variant, kind ("word", "part" or
+"correction") and the same columns as in the files with all others. Words which are missing in the dictionaries of these
+variants are still accepted, since nearly all of them are gaps ("Managementsystem").
 
 Usage: speller_lists.py <LanguageTool directory> <directory of the build directories> <language>..."""
 import re
@@ -52,6 +55,12 @@ GERMAN_PART_FLAGS = set("ohd")
 GERMAN_LISTS = [f"hunspell/{name}.txt" for name in ("spelling", "ignore", "spelling_custom")]
 # phrases which are ignored
 GERMAN_PHRASES = ["multitoken-ignore.txt", "multitoken-suggest.txt"]
+# code of the variant -> country in the names of its files
+GERMAN_VARIANTS = {"de-AT": "AT", "de-CH": "CH"}
+# in the code of `GermanSpellerRule`; it is "Büfett" in Germany
+GERMAN_VARIANT_CORRECTIONS = {
+    word: "Buffet" for word in ("Büffet", "Buffett", "Bufett", "Büffett", "Bufet", "Büfet")
+}
 # files with words of German compounds, and their names in `filters/compounds.txt`
 GERMAN_COMPOUND_LISTS = {
     "words_infix_s.txt": "infix_s",
@@ -107,17 +116,17 @@ def read_german_stems(path):
             yield word
 
 
-def read_german_parts(directory):
+def read_german_parts(directory, country="DE"):
     """The parts of compounds in the hunspell dictionary: first parts, middle parts, last parts and wrong words."""
     suffixes = defaultdict(list)
-    for line in (directory / "de_DE.aff").read_text(encoding="utf-8").splitlines():
+    for line in (directory / f"de_{country}.aff").read_text(encoding="utf-8").splitlines():
         fields = line.split()
         if len(fields) >= 5 and fields[0] == "SFX":
             stripped, (added, _, flags) = fields[2].replace("0", ""), fields[3].partition("/")
             suffixes[fields[1]].append((stripped, added.replace("0", ""), flags, re.compile(fields[4] + "$")))
 
     starts, middles, ends, wrong = set(), set(), set(), set()
-    for line in (directory / "de_DE.dic").read_text(encoding="utf-8").splitlines()[1:]:
+    for line in (directory / f"de_{country}.dic").read_text(encoding="utf-8").splitlines()[1:]:
         stem, _, stem_flags = line.split("\t")[0].strip().partition("/")
         if not stem or stem.startswith("#"):
             continue
@@ -206,6 +215,38 @@ def write_german_phrases(resources, build_dir, words, starts, middles, ends):
     (build_dir / "tags" / "multiwords.txt").write_text("".join(f"{phrase}\n" for phrase in unknown), encoding="utf-8")
 
 
+def write_german_variants(lt_dir, resources, build_dir, words, parts, expand):
+    """Writes the words, parts of compounds and corrections which only a variant has."""
+    lines = []
+    for code, country in GERMAN_VARIANTS.items():
+        # in Switzerland, words are known in both spellings
+        spell = (lambda word: word.replace("ß", "ss")) if country == "CH" else (lambda word: word)
+        frequencies, flags = {}, defaultdict(set)
+        with tempfile.TemporaryDirectory(dir=build_dir) as work_dir:
+            for word, frequency in export_dictionary(lt_dir, f"de/hunspell/de_{country}", Path(work_dir)):
+                frequencies[spell(word)] = max(frequency, frequencies.get(spell(word), 0))
+        starts, middles, ends, _ = read_german_parts(resources / "hunspell", country)
+        listed = [
+            word for line in read_lines(resources / "hunspell" / f"spelling-{code}.txt") for word in expand(line)
+        ]
+        for word in [*read_german_stems(resources / "hunspell" / f"de_{country}.dic"), *listed]:
+            frequencies.setdefault(spell(word), 0)
+        for word in ends:
+            flags[spell(word[0].upper() + word[1:])].add("e")
+        for word in listed:
+            flags[spell(word)].add("l")
+        known = {spell(word) for word in words}
+        for word in sorted(frequencies.keys() - known):
+            if not re.match("-|.*-$|.* ", word):
+                lines.append(f"{code}\tword\t{word}\t{frequencies[word]}\t{''.join(sorted(flags[word]))}".rstrip("\t"))
+        for name, of_variant, others in (("starts", starts, parts[0]), ("middles", middles, parts[1])):
+            others = {spell(part.lower()) for part in others}
+            added = {spell(part.lower()) for part in of_variant} - others
+            lines += [f"{code}\tpart\t{name}\t{part}" for part in sorted(added)]
+        lines += [f"{code}\tcorrection\t={word}\t{right}" for word, right in GERMAN_VARIANT_CORRECTIONS.items()]
+    (build_dir / "filters" / "speller_variants.txt").write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
+
+
 def make_speller_lists(lt_dir, build_dir, language):
     resources = lt_dir / "org" / "languagetool" / "resource" / language
     frequencies = {}
@@ -281,6 +322,7 @@ def make_speller_lists(lt_dir, build_dir, language):
 
     if language == "de":
         write_german_phrases(resources, build_dir, set(words), starts, middles, ends)
+        write_german_variants(lt_dir, resources, build_dir, words, (starts, middles), expand)
     filters = build_dir / "filters"
     filters.mkdir(exist_ok=True)
     (filters / "speller.txt").write_text(

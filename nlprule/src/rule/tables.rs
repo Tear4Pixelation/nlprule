@@ -59,6 +59,9 @@ pub(crate) struct TableRule {
     contexts: Vec<Context>,
     /// Only for [Kind::Texts]: texts in which nothing is wrong
     exceptions: Vec<String>,
+    /// Only for [Kind::Texts]: a part of texts which are correct in the variant of the language
+    #[serde(skip)]
+    correct_part: Option<String>,
 }
 
 /// The language data which the rules need.
@@ -139,6 +142,19 @@ fn value_at(node: crate::utils::automaton::Node) -> Option<String> {
 impl TableRule {
     fn has(&self, option: &str) -> bool {
         self.options.iter().any(|other| other == option)
+    }
+
+    /// Whether the rule is used for a variant of the language. Rules of only some variants have an option for each.
+    pub(crate) fn is_used(&self, variant: Option<&str>) -> bool {
+        let mut variants = self.options.iter().filter_map(|option| option.strip_prefix("variant=")).peekable();
+        variants.peek().is_none() || variants.any(|other| Some(other) == variant)
+    }
+
+    /// Adapts the rule to the variant: "Geschoß" is only an old spelling where the "o" is short, not in Austria.
+    pub(crate) fn set_variant(&mut self, code: &str) {
+        if self.kind == Kind::Texts && code == "de-AT" {
+            self.correct_part = Some("geschoß".to_string());
+        }
     }
 
     fn get(&self, key: &str) -> Option<String> {
@@ -614,6 +630,9 @@ impl TableRule {
 
     /// Whether an exception starts at the start of a match or ends at its end.
     fn is_exception(&self, text: &str, start: usize, end: usize) -> bool {
+        if self.correct_part.as_ref().map_or(false, |part| text[start..end].to_lowercase().contains(part.as_str())) {
+            return true;
+        }
         self.exceptions.iter().any(|exception| {
             let is_same = |part: Option<&str>| part.map_or(false, |part| part.to_lowercase() == exception.to_lowercase());
             is_same(text.get(start..start + exception.len()))
@@ -720,6 +739,7 @@ mod build {
                             entries: Dictionary::default(),
                             contexts: Vec::new(),
                             exceptions: Vec::new(),
+                            correct_part: None,
                         });
                         entries.push(Vec::new());
                     }
