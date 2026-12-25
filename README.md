@@ -118,6 +118,9 @@ cargo build -p nlprule-ffi --profile release-small --target wasm32-unknown-unkno
 (MIT). It does not know Asturian, Breton, Crimean Tatar, Galician and Irish, and never returns them. If one of them is a
 candidate, languages it could be mistaken for are not returned either, such as Spanish for Galician.
 
+Apps use `nlprule_store` and `nlprule_load_stored`, which work with files and notice damaged ones. Build them with the
+profile `release-native`, where a bug in a rule makes a check fail instead of ending the app.
+
 The library is 1.2 MB compressed. German needs about 90 MB of memory in it, and 2 to 3 ms per sentence.
 
 ## Building the files of a language

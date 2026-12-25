@@ -21,3 +21,8 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# for apps, which must not end because of a bug in a rule
+[profile.release-native]
+inherits = "release-small"
+panic = "unwind"

@@ -4,6 +4,8 @@
 //! [nlprule_buffer_free].
 
 mod detect;
+#[cfg(not(target_arch = "wasm32"))]
+mod files;
 
 use nlprule::{Rules, Tokenizer};
 use serde_json::json;
@@ -13,6 +15,52 @@ use std::slice;
 pub struct Checker {
     tokenizer: Tokenizer,
     rules: Rules,
+}
+
+impl Checker {
+    fn new(tokenizer: Tokenizer, mut rules: Rules, language: &[u8]) -> Option<Checker> {
+        rules.set_language(std::str::from_utf8(language).ok()?);
+        Some(Checker { tokenizer, rules })
+    }
+
+    /// The JSON of [nlprule_check]
+    fn check(&self, text: &str) -> Vec<u8> {
+        // the indices of matches mostly increase, so counting starts at the last one
+        let mut last = (0, 0);
+        let mut index = |byte: usize| {
+            if byte < last.0 {
+                last = (0, 0);
+            }
+            last = (byte, last.1 + text[last.0..byte].encode_utf16().count());
+            last.1
+        };
+        let found = self.rules.suggest(text, &self.tokenizer);
+        let found = found.iter().map(|suggestion| {
+            let span = suggestion.span().byte();
+            json!({
+                "rule": suggestion.source(),
+                "start": index(span.start),
+                "end": index(span.end),
+                "message": suggestion.message(),
+                "replacements": suggestion.replacements(),
+            })
+        });
+        serde_json::Value::Array(found.collect()).to_string().into_bytes()
+    }
+}
+
+/// Bytes which are passed to a function. Other languages may pass null for an empty text, which a slice must not have.
+unsafe fn bytes<'a>(data: *const u8, length: usize) -> &'a [u8] {
+    if length == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(data, length)
+    }
+}
+
+/// A bug in a rule must not end the app. Only works if the library is built with `panic = "unwind"`.
+fn guarded<T>(function: impl FnOnce() -> Option<T>) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(function)).ok().flatten()
 }
 
 #[repr(C)]
@@ -74,12 +122,11 @@ pub unsafe extern "C" fn nlprule_load(
     language_length: usize,
 ) -> *mut Checker {
     let load = || {
-        let tokenizer = Tokenizer::from_reader(slice::from_raw_parts(tokenizer, tokenizer_length)).ok()?;
-        let mut rules = Rules::from_reader(slice::from_raw_parts(rules, rules_length)).ok()?;
-        rules.set_language(std::str::from_utf8(slice::from_raw_parts(language, language_length)).ok()?);
-        Some(Checker { tokenizer, rules })
+        let tokenizer = Tokenizer::from_reader(bytes(tokenizer, tokenizer_length)).ok()?;
+        let rules = Rules::from_reader(bytes(rules, rules_length)).ok()?;
+        Checker::new(tokenizer, rules, bytes(language, language_length))
     };
-    load().map_or(std::ptr::null_mut(), |checker| Box::into_raw(Box::new(checker)))
+    guarded(load).map_or(std::ptr::null_mut(), |checker| Box::into_raw(Box::new(checker)))
 }
 
 /// # Safety
@@ -90,30 +137,15 @@ pub unsafe extern "C" fn nlprule_unload(checker: *mut Checker) {
 }
 
 /// Checks a text. Returns a JSON array of objects with `rule`, `start` and `end` (UTF-16 indices, as in JavaScript and
-/// Kotlin), `message` and `replacements`. Null if the text is not valid UTF-8.
+/// Kotlin), `message` and `replacements`. Null if the text is not valid UTF-8. Several threads can use a checker at once.
 ///
 /// # Safety
 /// The checker must be from [nlprule_load], and the pointer be valid for the length.
 #[no_mangle]
 pub unsafe extern "C" fn nlprule_check(checker: *const Checker, text: *const u8, length: usize) -> *mut Buffer {
-    let text = match std::str::from_utf8(slice::from_raw_parts(text, length)) {
-        Ok(text) => text,
-        Err(_) => return std::ptr::null_mut(),
-    };
     let checker = &*checker;
-    let index = |byte: usize| text[..byte].encode_utf16().count();
-    let found = checker.rules.suggest(text, &checker.tokenizer);
-    let found = found.iter().map(|suggestion| {
-        let span = suggestion.span().byte();
-        json!({
-            "rule": suggestion.source(),
-            "start": index(span.start),
-            "end": index(span.end),
-            "message": suggestion.message(),
-            "replacements": suggestion.replacements(),
-        })
-    });
-    Buffer::new(serde_json::Value::Array(found.collect()).to_string().into_bytes())
+    let check = || Some(checker.check(std::str::from_utf8(bytes(text, length)).ok()?));
+    guarded(check).map_or(std::ptr::null_mut(), Buffer::new)
 }
 
 /// The content of the file of a tokenizer (part 0) or of rules (1) in the form of [nlprule_unpacked], with all variants
@@ -123,7 +155,7 @@ pub unsafe extern "C" fn nlprule_check(checker: *const Checker, text: *const u8,
 /// The pointer must be valid for the length.
 #[no_mangle]
 pub unsafe extern "C" fn nlprule_unpack(file: *const u8, length: usize, part: u32) -> *mut Buffer {
-    let file = slice::from_raw_parts(file, length);
+    let file = bytes(file, length);
     let unpack = || {
         let mut bytes = Vec::new();
         match part {
@@ -132,7 +164,7 @@ pub unsafe extern "C" fn nlprule_unpack(file: *const u8, length: usize, part: u3
         };
         Some(bytes)
     };
-    unpack().map_or(std::ptr::null_mut(), Buffer::new)
+    guarded(unpack).map_or(std::ptr::null_mut(), Buffer::new)
 }
 
 /// The codes of the variants in a file of rules as a JSON array, the default one first. Null if it is not valid.
@@ -141,7 +173,7 @@ pub unsafe extern "C" fn nlprule_unpack(file: *const u8, length: usize, part: u3
 /// The pointer must be valid for the length.
 #[no_mangle]
 pub unsafe extern "C" fn nlprule_variants(rules: *const u8, length: usize) -> *mut Buffer {
-    match Rules::from_reader(slice::from_raw_parts(rules, length)) {
+    match Rules::from_reader(bytes(rules, length)) {
         Ok(rules) => Buffer::new(json!(rules.variants()).to_string().into_bytes()),
         Err(_) => std::ptr::null_mut(),
     }
@@ -160,11 +192,11 @@ pub unsafe extern "C" fn nlprule_detect(
     candidates_length: usize,
 ) -> *mut Buffer {
     let detect = || {
-        let text = std::str::from_utf8(slice::from_raw_parts(text, length)).ok()?;
-        let candidates = std::str::from_utf8(slice::from_raw_parts(candidates, candidates_length)).ok()?;
+        let text = std::str::from_utf8(bytes(text, length)).ok()?;
+        let candidates = std::str::from_utf8(bytes(candidates, candidates_length)).ok()?;
         detect::detect(text, candidates)
     };
-    detect().map_or(std::ptr::null_mut(), |code| Buffer::new(code.as_bytes().to_vec()))
+    guarded(detect).map_or(std::ptr::null_mut(), |code| Buffer::new(code.as_bytes().to_vec()))
 }
 
 /// The content of the file of the tokenizer (0) or the rules (1) in a form which loads many times faster, but is larger.
@@ -181,4 +213,15 @@ pub unsafe extern "C" fn nlprule_unpacked(checker: *const Checker, part: u32) ->
         _ => (*checker).rules.to_writer_unpacked(&mut bytes),
     };
     result.map_or(std::ptr::null_mut(), |_| Buffer::new(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    fn is_shareable<T: Send + Sync>() {}
+
+    /// The documentation of [nlprule_check](crate::nlprule_check) promises it.
+    #[test]
+    fn checkers_can_be_shared_by_threads() {
+        is_shareable::<crate::Checker>();
+    }
 }
