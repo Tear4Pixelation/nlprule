@@ -44,7 +44,7 @@ pub struct SpellerDict {
     /// Corrections made by hand, separated by tabs.
     corrections: Dictionary,
     /// Regexes of words, with the regex of the part to replace, and its replacement.
-    correction_patterns: Vec<[String; 3]>,
+    correction_patterns: Vec<(Regex, Regex, String)>,
     /// The variants of the language which have more words, only the used one after [SpellerDict::set_variant].
     variants: Vec<SpellerVariant>,
     /// Code of the variant which is used.
@@ -236,8 +236,9 @@ impl SpellerDict {
         let patterns = text.lines().filter_map(|line| line.strip_prefix('~'));
         self.correction_patterns = patterns
             .filter_map(|line| {
-                let mut fields = line.split('\t').map(|field| field.to_string());
-                Some([fields.next()?, fields.next()?, fields.next()?])
+                let mut fields = line.split('\t');
+                let word = Regex::new(format!("^(?:{})$", fields.next()?));
+                Some((word, Regex::new(fields.next()?.to_string()), fields.next()?.to_string()))
             })
             .collect();
     }
@@ -347,9 +348,8 @@ impl SpellerDict {
         let matching = self
             .correction_patterns
             .iter()
-            .find(|[pattern, ..]| Regex::new(format!("^(?:{})$", pattern)).is_match(word));
-        matching.map_or_else(Vec::new, |[_, wrong, right]| {
-            let wrong = Regex::new(wrong.clone());
+            .find(|(pattern, ..)| pattern.is_match(word));
+        matching.map_or_else(Vec::new, |(_, wrong, right)| {
             let captures = wrong.captures(word);
             let part = captures.as_ref().and_then(|captures| captures.get(0));
             part.map(|part| format!("{}{}{}", &word[..part.start()], right, &word[part.end()..])).into_iter().collect()

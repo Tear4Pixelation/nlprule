@@ -2,7 +2,7 @@
 
 use crate::rule::priorities::Priorities;
 use crate::types::*;
-use crate::utils::{codec, parallelism::MaybeParallelRefIterator};
+use crate::utils::codec;
 use crate::{rule::id::Selector, rule::MatchSentence, rule::Rule, tokenizer::Tokenizer, Error};
 use fs_err::File;
 use serde::{Deserialize, Serialize};
@@ -67,6 +67,9 @@ pub struct Rules {
     /// Built when it is needed first
     #[serde(skip)]
     pub(crate) index: once_cell::sync::OnceCell<crate::rule::index::RuleIndex>,
+    /// The phrases with words which are written with a capital letter in German, parsed when they are needed first
+    #[serde(skip)]
+    pub(crate) case_phrases: once_cell::sync::OnceCell<crate::rule::german::phrases::Phrases>,
 }
 
 
@@ -434,6 +437,10 @@ impl Rules {
                 crate::rule::german::Resources {
                     exceptions: &self.exceptions,
                     word_lists: &self.word_lists,
+                    case_phrases: self.case_phrases.get_or_init(|| {
+                        let phrases = self.word_lists.get("case_phrases");
+                        crate::rule::german::phrases::Phrases::new(phrases.unwrap_or(&Default::default()))
+                    }),
                     synthesizer,
                     speller,
                 },
@@ -541,9 +548,11 @@ impl Rules {
         let index = self.index.get_or_init(|| {
             crate::rule::index::RuleIndex::new(self.rules.iter().map(|rule| &rule.engine), false)
         });
+        // one after the other: a sentence is too little work for threads, and every thread
+        // needs its own cache for every pattern
         let mut output: Vec<(usize, Suggestion)> = index
             .candidates(&sentence)
-            .maybe_par_iter()
+            .iter()
             .map(|i| (*i as usize, &self.rules[*i as usize]))
             .filter(|(_, rule)| rule.enabled())
             .map(|(i, rule)| {
@@ -876,6 +885,7 @@ where
             tables: Default::default(),
             priorities: Default::default(),
             index: Default::default(),
+            case_phrases: Default::default(),
         }
     }
 }

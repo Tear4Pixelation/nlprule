@@ -8,7 +8,7 @@ use crate::{
     rule::id::{Index, Selector},
     rule::MatchSentence,
     types::*,
-    utils::{codec, parallelism::MaybeParallelRefIterator, regex::Regex},
+    utils::{codec, regex::Regex},
     Error,
 };
 use fs_err::File;
@@ -265,17 +265,16 @@ impl Tokenizer {
             let match_sentence = MatchSentence::new(&complete_sentence);
 
             let result = candidates[i..]
-                .maybe_par_iter()
+                .iter()
                 .enumerate()
-                .filter_map(|(j, rule)| {
+                .find_map(|(j, rule)| {
                     let changes = self.rules[*rule as usize].apply(&match_sentence);
                     if changes.is_empty() {
                         None
                     } else {
                         Some((j + i, changes))
                     }
-                })
-                .find_first(|_| true);
+                });
 
             if let Some((index, changes)) = result {
                 self.rules[candidates[index] as usize].change(&mut sentence, changes);

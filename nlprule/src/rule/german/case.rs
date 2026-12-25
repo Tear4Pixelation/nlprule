@@ -542,29 +542,8 @@ impl<'a, 's> Checker<'a, 's> {
         }
     }
 
-    /// Phrases like "Goldene Regel". Each of their words is a regex.
     fn is_exception_phrase(&self, i: usize) -> bool {
-        let matches = |pattern: &str, text: &str| {
-            if pattern.chars().all(|c| c.is_alphanumeric() || c == '-') {
-                pattern == text
-            } else {
-                Regex::new(format!("^(?:{})$", pattern)).is_match(text)
-            }
-        };
-        let phrases = match self.resources.word_lists.get("case_phrases") {
-            Some(phrases) => phrases,
-            None => return false,
-        };
-        phrases.iter().any(|phrase| {
-            let patterns: Vec<&str> = phrase.split(' ').collect();
-            (0..patterns.len()).any(|position| {
-                i >= position
-                    && matches(patterns[position], self.text(i))
-                    && patterns.iter().enumerate().all(|(other, pattern)| {
-                        let index = i - position + other;
-                        index < self.words.len() && matches(pattern, self.text(index))
-                    })
-            })
-        })
+        let texts: Vec<&str> = (0..self.words.len()).map(|index| self.text(index)).collect();
+        self.resources.case_phrases.contain(&texts, i)
     }
 }

@@ -8,6 +8,7 @@ mod case;
 mod chunker;
 mod dash;
 mod compounds;
+pub(crate) mod phrases;
 mod relative_clause;
 mod speller;
 mod streets;
@@ -31,6 +32,7 @@ use once_cell::unsync::OnceCell;
 pub(crate) struct Resources<'a> {
     pub exceptions: &'a Exceptions,
     pub word_lists: &'a WordLists,
+    pub case_phrases: &'a phrases::Phrases,
     pub synthesizer: &'a Synthesizer,
     pub speller: &'a SpellerDict,
 }

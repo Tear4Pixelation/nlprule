@@ -502,6 +502,7 @@ impl Rules {
             tables: Default::default(),
             priorities: Default::default(),
             index: Default::default(),
+            case_phrases: Default::default(),
         }
     }
 
