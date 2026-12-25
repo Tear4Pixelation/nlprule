@@ -3,6 +3,8 @@
 //! Bytes are passed as pointer and length. Functions which return bytes return a [Buffer], which has to be released with
 //! [nlprule_buffer_free].
 
+mod detect;
+
 use nlprule::{Rules, Tokenizer};
 use serde_json::json;
 use std::slice;
@@ -114,8 +116,60 @@ pub unsafe extern "C" fn nlprule_check(checker: *const Checker, text: *const u8,
     Buffer::new(serde_json::Value::Array(found.collect()).to_string().into_bytes())
 }
 
+/// The content of the file of a tokenizer (part 0) or of rules (1) in the form of [nlprule_unpacked], with all variants
+/// of the language. [nlprule_load] can load any of them from it, so one stored copy is enough. Null if it is not valid.
+///
+/// # Safety
+/// The pointer must be valid for the length.
+#[no_mangle]
+pub unsafe extern "C" fn nlprule_unpack(file: *const u8, length: usize, part: u32) -> *mut Buffer {
+    let file = slice::from_raw_parts(file, length);
+    let unpack = || {
+        let mut bytes = Vec::new();
+        match part {
+            0 => Tokenizer::from_reader(file).ok()?.to_writer_unpacked(&mut bytes).ok()?,
+            _ => Rules::from_reader(file).ok()?.to_writer_unpacked(&mut bytes).ok()?,
+        };
+        Some(bytes)
+    };
+    unpack().map_or(std::ptr::null_mut(), Buffer::new)
+}
+
+/// The codes of the variants in a file of rules as a JSON array, the default one first. Null if it is not valid.
+///
+/// # Safety
+/// The pointer must be valid for the length.
+#[no_mangle]
+pub unsafe extern "C" fn nlprule_variants(rules: *const u8, length: usize) -> *mut Buffer {
+    match Rules::from_reader(slice::from_raw_parts(rules, length)) {
+        Ok(rules) => Buffer::new(json!(rules.variants()).to_string().into_bytes()),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// The language a text is written in, out of `candidates`: our codes separated by commas, like "de,en". Returns its code,
+/// or null if the text is too short or unclear, or not valid UTF-8. Needs no loaded language.
+///
+/// # Safety
+/// The pointers must be valid for their lengths.
+#[no_mangle]
+pub unsafe extern "C" fn nlprule_detect(
+    text: *const u8,
+    length: usize,
+    candidates: *const u8,
+    candidates_length: usize,
+) -> *mut Buffer {
+    let detect = || {
+        let text = std::str::from_utf8(slice::from_raw_parts(text, length)).ok()?;
+        let candidates = std::str::from_utf8(slice::from_raw_parts(candidates, candidates_length)).ok()?;
+        detect::detect(text, candidates)
+    };
+    detect().map_or(std::ptr::null_mut(), |code| Buffer::new(code.as_bytes().to_vec()))
+}
+
 /// The content of the file of the tokenizer (0) or the rules (1) in a form which loads many times faster, but is larger.
-/// It is meant to be stored on the device after the first start. Null if it can not be created.
+/// It is meant to be stored on the device after the first start. Null if it can not be created. The rules only contain the
+/// variant the checker was loaded with, see [nlprule_unpack] for all of them.
 ///
 /// # Safety
 /// The checker must be from [nlprule_load].

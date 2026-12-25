@@ -114,6 +114,10 @@ cargo build -p nlprule-ffi --profile release-small --target wasm32-unknown-unkno
     --no-default-features --features regex-fancy
 ```
 
+`nlprule_detect` finds out which of a few languages a text is written in, with [whatlang](https://github.com/greyblake/whatlang-rs)
+(MIT). It does not know Asturian, Breton, Crimean Tatar, Galician and Irish, and never returns them. If one of them is a
+candidate, languages it could be mistaken for are not returned either, such as Spanish for Galician.
+
 The library is 1.2 MB compressed. German needs about 90 MB of memory in it, and 2 to 3 ms per sentence.
 
 ## Building the files of a language
