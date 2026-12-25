@@ -18,6 +18,10 @@ VARIANTS = {
     "nl": {"nl-NL": "nl-NL"},
 }
 
+# Rules which are left out. This one asks for "organize" instead of "organise", which most people in Britain write.
+# "organize" is correct there as well, so nothing else depends on it.
+LEFT_OUT = {"en-GB": {"OXFORD_SPELLING_Z_NOT_S"}}
+
 
 class EntityResolver(ET.Resolver):
     """Finds the files with entities by their name, their paths are relative to the directory of the language."""
@@ -39,8 +43,12 @@ def main():
             directory = build_dirs / language / "variants" / variant
             directory.mkdir(parents=True, exist_ok=True)
             for path in (lt_dir / "org/languagetool/rules" / language / source).glob("*.xml"):
+                rules = ET.parse(str(path), parser)
+                for group in rules.xpath("//rulegroup"):
+                    if group.get("id") in LEFT_OUT.get(variant, ()):
+                        group.getparent().remove(group)
                 with open(directory / path.name, "wb") as file:
-                    ET.parse(str(path), parser).write_c14n(file)
+                    rules.write_c14n(file)
 
 
 if __name__ == "__main__":
